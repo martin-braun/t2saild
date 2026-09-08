@@ -59,6 +59,7 @@ class FakeSysfs(unittest.TestCase):
             'printf \'%s\\n\' "$*" >> "$T2SAILD_TEST_CPUPOWER_LOG"\n'
             "printf 'fake-cpupower %s\\n' \"$*\"\n"
             'if [ "$T2SAILD_TEST_CPUPOWER_MODE" = fail ]; then exit 1; fi\n'
+            'if [ "$T2SAILD_TEST_CPUPOWER_MODE" = fail_profile ] && [ "$3" = performance ]; then exit 1; fi\n'
             'if [ "$T2SAILD_TEST_CPUPOWER_MODE" = mismatch ]; then\n'
             "  printf '%s\\n' performance > \"$T2SAILD_TEST_GOVERNOR\"\n"
             "else\n"
@@ -210,7 +211,7 @@ class CliTests(FakeSysfs):
         environment["T2SAILD_POLL_LIMIT"] = "1"
         environment["T2SAILD_NO_DELAY"] = "1"
         environment["PATH"] = (
-            f"{self.cpupower_bin}{os.pathsep}{environment['PATH']}"
+            f"{self.cpupower_bin}{os.pathsep}{self.utility_bin}{os.pathsep}{environment['PATH']}"
         )
         environment["T2SAILD_TEST_CPUPOWER_LOG"] = str(self.cpupower_log)
         environment["T2SAILD_TEST_CAT_LOG"] = str(self.cat_log)
@@ -248,7 +249,7 @@ class CliTests(FakeSysfs):
             with self.subTest(option=option):
                 version_result = self.run_cli(option)
                 self.assertEqual(0, version_result.returncode)
-                self.assertEqual("t2saild 0.1.0\n", version_result.stdout)
+                self.assertEqual("t2saild 0.1.1\n", version_result.stdout)
 
     def test_options_are_accepted_only_before_operands(self):
         for option in ("-v", "--verbose"):
@@ -274,7 +275,10 @@ class CliTests(FakeSysfs):
             ("83", "77", "performance", "powersave", "extra"),
         ):
             with self.subTest(args=args):
-                self.assertNotEqual(0, self.run_cli(*args).returncode)
+                self.write(self.limit, "80\n")
+                result = self.run_cli(*args)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("80\n", self.limit.read_text())
 
     def test_threshold_bounds_and_text_fail_before_control(self):
         for maximum, minimum in (
@@ -291,15 +295,86 @@ class CliTests(FakeSysfs):
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn("20 <= MIN < MAX <= 99", result.stderr)
 
-    def test_threshold_order_defaults_and_explicit_profiles(self):
-        default_result = self.run_cli("83", "77")
+    def test_threshold_order_and_explicit_profiles(self):
+        result = self.run_cli("83", "77")
+        self.assertEqual(0, result.returncode)
         explicit_result = self.run_cli("83", "77", "performance", "powersave")
-        self.assertEqual(0, default_result.returncode)
         self.assertEqual(0, explicit_result.returncode)
-        self.assertEqual(default_result.stdout, explicit_result.stdout)
-        for args in (("83",), ("83", "77", "performance")):
+        for args in (
+            ("83",),
+            ("83", "77", "performance"),
+            ("83", "77", "", "powersave"),
+            ("83", "77", "performance", ""),
+        ):
             with self.subTest(args=args):
-                self.assertNotEqual(0, self.run_cli(*args).returncode)
+                self.write(self.limit, "80\n")
+                if self.cpupower_log.exists():
+                    self.cpupower_log.unlink()
+                if self.cat_log.exists():
+                    self.cat_log.unlink()
+                result = self.run_cli(*args)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("80\n", self.limit.read_text())
+                self.assertEqual([], self.cat_calls(self.limit))
+                self.assertEqual([], self.governor_calls())
+                self.assertEqual(
+                    [],
+                    self.cat_calls(
+                        self.cpufreq / "scaling_available_governors"
+                    ),
+                )
+                self.assertEqual(
+                    [], self.cat_calls(self.cpufreq / "scaling_governor")
+                )
+
+    def test_bclm_only_ignores_governor_dependencies_and_access(self):
+        self.cpupower.unlink()
+        (self.cpufreq / "scaling_available_governors").unlink()
+        (self.cpufreq / "scaling_governor").unlink()
+        result = self.run_daemon(path_only=True)
+        self.assert_clean_exit(result)
+        self.assertEqual([], self.governor_calls())
+        self.assertEqual(
+            [], self.cat_calls(self.cpufreq / "scaling_available_governors")
+        )
+        self.assertEqual([], self.cat_calls(self.cpufreq / "scaling_governor"))
+        self.assertNotIn("setprofile", result.stdout)
+
+    def test_bclm_only_signals_restore_limit_without_governor_activity(self):
+        cpupower_script = self.cpupower.read_text()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signum=signum):
+                self.write(self.cpupower, cpupower_script)
+                os.chmod(self.cpupower, 0o755)
+                for path in (
+                    self.cpufreq / "scaling_available_governors",
+                    self.cpufreq / "scaling_governor",
+                ):
+                    if path.exists():
+                        path.unlink()
+                process = self.start_daemon(polls=10)
+                self.assertIn("record=startup", process.stdout.readline())
+                process.send_signal(signum)
+                stdout, stderr = process.communicate(timeout=4)
+                self.assertEqual(0, process.returncode, stderr)
+                self.assertEqual("100\n", self.limit.read_text())
+                self.assertIn("record=cleanup target=100 limit=100", stdout)
+                self.assertEqual([], self.governor_calls())
+                self.assertEqual(
+                    [], self.cat_calls(self.cpufreq / "scaling_governor")
+                )
+
+    def test_omitted_profiles_disable_governor_access(self):
+        self.cpupower.unlink()
+        (self.cpufreq / "scaling_available_governors").unlink()
+        (self.cpufreq / "scaling_governor").unlink()
+        result = self.run_daemon(path_only=True)
+        self.assert_clean_exit(result)
+        self.assertEqual([], self.governor_calls())
+        self.assertEqual(
+            [], self.cat_calls(self.cpufreq / "scaling_available_governors")
+        )
+        self.assertEqual([], self.cat_calls(self.cpufreq / "scaling_governor"))
 
 
 class StartupAndStateTests(FakeSysfs):
@@ -329,7 +404,9 @@ class StartupAndStateTests(FakeSysfs):
     def test_discharging_debounce_counts_startup_and_saturates_at_five(self):
         self.write_charge(3414500, 6829000)
         self.write_status("Discharging\n")
-        result = self.run_daemon(polls=7, verbose=True)
+        result = self.run_daemon(
+            polls=7, verbose=True, profile="performance", batprofile="powersave"
+        )
         records = [
             line
             for line in result.stdout.splitlines()
@@ -337,7 +414,21 @@ class StartupAndStateTests(FakeSysfs):
         ]
         self.assertEqual(8, len(records))
         self.assertTrue(all("state=discharging" in line for line in records))
-        self.assertEqual(["frequency-set -g powersave"], self.governor_calls())
+        self.assertEqual(
+            ["frequency-set -g powersave", "frequency-set -g performance"],
+            self.governor_calls(),
+        )
+        self.assertNotIn(
+            "record=setprofile from=performance target=powersave streak=1",
+            result.stdout,
+        )
+        self.assertNotIn(
+            "record=setprofile from=performance target=powersave streak=4",
+            result.stdout,
+        )
+        self.assertEqual(
+            "performance\n", (self.cpufreq / "scaling_governor").read_text()
+        )
         self.assertEqual(
             1,
             result.stdout.count(
@@ -351,7 +442,9 @@ class StartupAndStateTests(FakeSysfs):
     def test_non_discharging_status_resets_and_restores_profile(self):
         self.write_charge(3414500, 6829000)
         self.write_status("Discharging\n")
-        process = self.start_daemon(polls=9, verbose=True)
+        process = self.start_daemon(
+            polls=9, verbose=True, profile="performance", batprofile="powersave"
+        )
         self.assertIn("record=startup", process.stdout.readline())
         for _ in range(3):
             self.assertIn("record=poll", process.stdout.readline())
@@ -390,6 +483,9 @@ class StartupAndStateTests(FakeSysfs):
             ["frequency-set -g powersave", "frequency-set -g performance"],
             self.governor_calls(),
         )
+        self.assertEqual(
+            "performance\n", (self.cpufreq / "scaling_governor").read_text()
+        )
         self.assertNotIn("record=setprofile", "".join(later_polls) + stdout)
 
     def test_other_nonempty_statuses_select_regular_profile(self):
@@ -408,6 +504,34 @@ class StartupAndStateTests(FakeSysfs):
                 self.assertNotIn("state=discharging", result.stdout)
                 self.assertEqual([], self.governor_calls())
                 self.assertNotIn("record=setprofile", result.stdout)
+
+    def test_explicit_profiles_use_profile_for_every_non_discharging_status(
+        self,
+    ):
+        for value in (
+            "Charging\n",
+            "not-a-status\n",
+            "discharging\n",
+            "Discharging \n",
+        ):
+            with self.subTest(value=value):
+                self.write(self.limit, "83\n")
+                self.write_status(value)
+                self.write(self.cpufreq / "scaling_governor", "performance\n")
+                if self.cpupower_log.exists():
+                    self.cpupower_log.unlink()
+                result = self.run_daemon(
+                    profile="powersave", batprofile="performance"
+                )
+                self.assert_clean_exit(result)
+                self.assertEqual(
+                    ["frequency-set -g powersave"], self.governor_calls()
+                )
+                self.assertIn(
+                    "record=setprofile from=performance target=powersave",
+                    result.stdout,
+                )
+                self.assertNotIn("streak=5", result.stdout)
 
     def test_missing_or_empty_status_fails_after_bclm_control(self):
         for unreadable in (False, True):
@@ -472,8 +596,15 @@ class StartupAndStateTests(FakeSysfs):
         )
         self.assert_clean_exit(result)
         self.assertEqual(
-            ["frequency-set -g powersave", "frequency-set -g performance"],
+            [
+                "frequency-set -g powersave",
+                "frequency-set -g performance",
+                "frequency-set -g powersave",
+            ],
             self.governor_calls(),
+        )
+        self.assertEqual(
+            "powersave\n", (self.cpufreq / "scaling_governor").read_text()
         )
 
         self.write(self.limit, "80\n")
@@ -485,7 +616,12 @@ class StartupAndStateTests(FakeSysfs):
         self.assertEqual("80\n", self.limit.read_text())
 
     def test_governor_equality_skips_command_on_quiet_polls(self):
-        result = self.run_daemon(polls=3, verbose=False)
+        result = self.run_daemon(
+            polls=3,
+            verbose=False,
+            profile="performance",
+            batprofile="powersave",
+        )
         self.assert_clean_exit(result)
         self.assertEqual([], self.governor_calls())
         self.assertNotIn("record=setprofile", result.stdout)
@@ -495,7 +631,9 @@ class StartupAndStateTests(FakeSysfs):
     ):
         self.write_charge(3414500, 6829000)
         self.write(self.cpufreq / "scaling_governor", "powersave\n")
-        result = self.run_daemon(verbose=False)
+        result = self.run_daemon(
+            verbose=False, profile="performance", batprofile="powersave"
+        )
         self.assert_clean_exit(result)
         lines = result.stdout.splitlines()
         self.assertEqual(
@@ -511,7 +649,12 @@ class StartupAndStateTests(FakeSysfs):
 
     def test_quiet_poll_mismatch_emits_setprofile_without_poll(self):
         self.write_charge(3414500, 6829000)
-        process = self.start_daemon(polls=2, verbose=False)
+        process = self.start_daemon(
+            polls=2,
+            verbose=False,
+            profile="performance",
+            batprofile="powersave",
+        )
         self.assertIn("record=startup", process.stdout.readline())
         self.write(self.cpufreq / "scaling_governor", "powersave\n")
         stdout, stderr = process.communicate(timeout=8)
@@ -550,7 +693,12 @@ exec """,
                 1,
             ),
         )
-        process = self.start_daemon(polls=5, verbose=True)
+        process = self.start_daemon(
+            polls=5,
+            verbose=True,
+            profile="performance",
+            batprofile="powersave",
+        )
         startup = process.stdout.readline()
         first_poll = process.stdout.readline()
         second_poll = process.stdout.readline()
@@ -591,6 +739,7 @@ exec """,
             [
                 "frequency-set -g performance",
                 "frequency-set -g powersave",
+                "frequency-set -g performance",
             ],
             self.governor_calls(),
         )
@@ -615,7 +764,11 @@ exec """,
         ):
             with self.subTest(setup=setup):
                 setup()
-                result = self.run_daemon(path_only=True)
+                result = self.run_daemon(
+                    path_only=True,
+                    profile="performance",
+                    batprofile="powersave",
+                )
                 self.assertNotEqual(0, result.returncode)
                 self.assertTrue(
                     "governor" in result.stderr or "cpupower" in result.stderr
@@ -639,7 +792,11 @@ exec """,
                 self.write(self.limit, "80\n")
                 self.write_status("Discharging\n")
                 process = self.start_daemon(
-                    polls=5, verbose=True, cpu_mode=mode
+                    polls=5,
+                    verbose=True,
+                    profile="performance",
+                    batprofile="powersave",
+                    cpu_mode=mode,
                 )
                 self.assertIn("record=startup", process.stdout.readline())
                 stdout, stderr = process.communicate(timeout=8)
@@ -663,7 +820,9 @@ exec """,
     def test_startup_governor_command_failure_restores_bclm(self):
         self.write_status("Discharging\n")
         self.write(self.cpufreq / "scaling_governor", "powersave\n")
-        result = self.run_daemon(cpu_mode="fail")
+        result = self.run_daemon(
+            cpu_mode="fail", profile="performance", batprofile="powersave"
+        )
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("100\n", self.limit.read_text())
         self.assertIn("governor command failed", result.stderr)
@@ -674,9 +833,112 @@ exec """,
             result.stdout,
         )
 
+    def test_cleanup_profile_failure_still_restores_bclm(self):
+        self.write_status("Discharging\n")
+        self.write(self.cpufreq / "scaling_governor", "powersave\n")
+        result = self.run_daemon(
+            cpu_mode="fail", profile="performance", batprofile="powersave"
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("100\n", self.limit.read_text())
+        self.assertIn("cleanup governor command failed", result.stderr)
+        self.assertIn("record=cleanup target=100 limit=100", result.stdout)
+
+    def test_cleanup_governor_read_failure_still_attempts_profile_and_bclm(
+        self,
+    ):
+        self.write(self.cpufreq / "scaling_governor", "powersave\n")
+        cat = self.utility_bin / "cat"
+        cat_script = cat.read_text()
+        governor_reads = self.root / "governor-reads"
+        self.write(
+            cat,
+            cat_script.replace(
+                "exec ",
+                f"""case "$1" in
+  *scaling_governor)
+  reads=0
+  if [ -f "{governor_reads}" ]; then
+    IFS= read -r reads < "{governor_reads}"
+  fi
+  reads=$((reads + 1))
+  printf '%s\\n' "$reads" > "{governor_reads}"
+  if [ "$reads" -eq 5 ]; then exit 1; fi
+  ;;
+esac
+exec """,
+                1,
+            ),
+        )
+        result = self.run_daemon(profile="performance", batprofile="powersave")
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("100\n", self.limit.read_text())
+        self.assertEqual(
+            [
+                "frequency-set -g performance",
+                "frequency-set -g performance",
+            ],
+            self.governor_calls(),
+        )
+        self.assertIn("cleanup governor read failed", result.stderr)
+        self.assertEqual(
+            "performance\n", (self.cpufreq / "scaling_governor").read_text()
+        )
+        self.assertIn("record=cleanup target=100 limit=100", result.stdout)
+
+    def test_cleanup_bclm_failure_still_restores_profile(self):
+        self.write_status("Discharging\n")
+        process = self.start_daemon(
+            polls=20,
+            zero_delay=False,
+            profile="performance",
+            batprofile="powersave",
+        )
+        lines = []
+        while not any(
+            "fake-cpupower frequency-set -g powersave" in line for line in lines
+        ):
+            lines.append(process.stdout.readline())
+        self.limit.unlink()
+        self.limit.mkdir()
+        stdout, stderr = process.communicate(timeout=8)
+        self.assertNotEqual(0, process.returncode)
+        self.assertIn("cleanup write failed", stderr)
+        self.assertEqual(
+            ["frequency-set -g powersave", "frequency-set -g performance"],
+            self.governor_calls(),
+        )
+        self.assertEqual(
+            "performance\n", (self.cpufreq / "scaling_governor").read_text()
+        )
+
+    def test_cleanup_both_failures_keep_both_diagnostics_and_nonzero(self):
+        self.write_status("Discharging\n")
+        process = self.start_daemon(
+            polls=20,
+            zero_delay=False,
+            profile="performance",
+            batprofile="powersave",
+            cpu_mode="fail_profile",
+        )
+        lines = []
+        while not any(
+            "fake-cpupower frequency-set -g powersave" in line for line in lines
+        ):
+            lines.append(process.stdout.readline())
+        self.limit.unlink()
+        self.limit.mkdir()
+        stdout, stderr = process.communicate(timeout=8)
+        self.assertNotEqual(0, process.returncode)
+        self.assertIn("cleanup governor command failed", stderr)
+        self.assertIn("cleanup write failed", stderr)
+        self.assertNotIn("record=cleanup", stdout)
+
     def test_governor_readback_is_checked_each_poll(self):
         self.write(self.limit, "83\n")
-        process = self.start_daemon(polls=3, verbose=True)
+        process = self.start_daemon(
+            polls=3, verbose=True, profile="performance", batprofile="powersave"
+        )
         process.stdout.readline()
         process.stdout.readline()
         self.write(self.cpufreq / "scaling_governor", "not a governor\n")
@@ -876,7 +1138,12 @@ exec """,
                     6829000,
                 )
                 self.write_status("Discharging\n")
-                process = self.start_daemon(polls=4, verbose=True)
+                process = self.start_daemon(
+                    polls=4,
+                    verbose=True,
+                    profile="performance",
+                    batprofile="powersave",
+                )
                 startup = process.stdout.readline()
                 self.assertIn("record=startup", startup)
                 self.assertIn("state=discharging", startup)
@@ -905,6 +1172,48 @@ exec """,
                     "fake-cpupower frequency-set -g powersave",
                     stdout,
                 )
+
+    def test_explicit_cleanup_restores_profile_not_launch_or_batprofile(self):
+        self.write(self.cpufreq / "scaling_governor", "schedutil\n")
+        self.write_status("Discharging\n")
+        result = self.run_daemon(
+            polls=5, profile="powersave", batprofile="performance"
+        )
+        self.assert_clean_exit(result)
+        self.assertEqual(
+            [
+                "frequency-set -g powersave",
+                "frequency-set -g performance",
+                "frequency-set -g powersave",
+            ],
+            self.governor_calls(),
+        )
+        self.assertEqual(
+            "powersave\n", (self.cpufreq / "scaling_governor").read_text()
+        )
+
+    def test_explicit_cleanup_restores_custom_profile_operand(self):
+        self.write(
+            self.cpufreq / "scaling_available_governors",
+            "schedutil ondemand\n",
+        )
+        self.write(self.cpufreq / "scaling_governor", "ondemand\n")
+        self.write_status("Discharging\n")
+        result = self.run_daemon(
+            polls=5, profile="schedutil", batprofile="ondemand"
+        )
+        self.assert_clean_exit(result)
+        self.assertEqual(
+            [
+                "frequency-set -g schedutil",
+                "frequency-set -g ondemand",
+                "frequency-set -g schedutil",
+            ],
+            self.governor_calls(),
+        )
+        self.assertEqual(
+            "schedutil\n", (self.cpufreq / "scaling_governor").read_text()
+        )
 
     def test_sailing_remains_sailing_at_minimum(self):
         for (
@@ -1166,7 +1475,10 @@ class DiscoveryAndIoTests(FakeSysfs):
             with self.subTest(signum=signum):
                 self.write(self.limit, "80\n")
                 self.write_charge(3414500, 6829000)
-                process = self.start_daemon(polls=10)
+                self.write(self.cpufreq / "scaling_governor", "powersave\n")
+                process = self.start_daemon(
+                    polls=10, profile="performance", batprofile="powersave"
+                )
                 self.assertEqual(
                     "record=startup min=77 max=83 limit=84 target=84 capacity=50 "
                     "state=charging\n",
@@ -1176,6 +1488,10 @@ class DiscoveryAndIoTests(FakeSysfs):
                 stdout, stderr = process.communicate(timeout=4)
                 self.assertEqual(0, process.returncode, stderr)
                 self.assertEqual("100\n", self.limit.read_text())
+                self.assertEqual(
+                    "performance\n",
+                    (self.cpufreq / "scaling_governor").read_text(),
+                )
                 self.assertIn("record=cleanup target=100 limit=100", stdout)
 
 

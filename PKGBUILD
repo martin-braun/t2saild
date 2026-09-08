@@ -1,6 +1,6 @@
 # Maintainer: Martin Braun <martin-braun@w9mail.com>
 pkgname=t2saild
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Shell daemon for T2 Mac battery sail control with OpenRC service definition"
 arch=('x86_64')
