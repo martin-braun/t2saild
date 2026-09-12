@@ -18,12 +18,26 @@ class FakeSysfs(unittest.TestCase):
         self.battery = self.root / "class/power_supply/BAT0"
         self.status = self.battery / "status"
         self.cpufreq = self.root / "devices/system/cpu/cpu0/cpufreq"
+        self.epp_root = self.root / "devices/system/cpu/cpufreq"
         self.cpupower_bin = self.root / "bin"
         self.utility_bin = self.root / "utility-bin"
         self.cpupower_log = self.root / "cpupower.log"
         self.cat_log = self.root / "cat.log"
         self.battery.mkdir(parents=True)
-        self.cpufreq.mkdir(parents=True)
+        self.cpufreq.parent.mkdir(parents=True)
+        self.epp_root.mkdir(parents=True)
+        for policy in ("policy0", "policy2"):
+            policy_path = self.epp_root / policy
+            policy_path.mkdir(parents=True)
+            self.write(
+                policy_path / "energy_performance_available_preferences",
+                "balance_performance balance_power\n",
+            )
+            self.write(
+                policy_path / "energy_performance_preference",
+                "balance_performance\n",
+            )
+        self.cpufreq.symlink_to(Path("../cpufreq/policy0"))
         self.cpupower_bin.mkdir()
         self.utility_bin.mkdir()
         for utility in ("cat", "find", "id", "sh"):
@@ -52,12 +66,17 @@ class FakeSysfs(unittest.TestCase):
             "performance powersave\n",
         )
         self.write(self.cpufreq / "scaling_governor", "performance\n")
+        self.write(
+            self.cpufreq / "energy_performance_preference",
+            "balance_performance\n",
+        )
         self.cpupower = self.cpupower_bin / "cpupower"
         self.write(
             self.cpupower,
             "#!/bin/sh\n"
             'printf \'%s\\n\' "$*" >> "$T2SAILD_TEST_CPUPOWER_LOG"\n'
             "printf 'fake-cpupower %s\\n' \"$*\"\n"
+            'if [ "$1" != frequency-set ] || [ "$2" != -g ]; then exit 2; fi\n'
             'if [ "$T2SAILD_TEST_CPUPOWER_MODE" = fail ]; then exit 1; fi\n'
             'if [ "$T2SAILD_TEST_CPUPOWER_MODE" = fail_profile ] && [ "$3" = performance ]; then exit 1; fi\n'
             'if [ "$T2SAILD_TEST_CPUPOWER_MODE" = mismatch ]; then\n'
@@ -236,7 +255,8 @@ class CliTests(FakeSysfs):
             "Maintain battery charge between MIN and MAX.\n"
             "\n"
             "  -v, --verbose   Print record=poll min=<MIN> max=<MAX> limit=<LIMIT> "
-            "target=<TARGET> capacity=<CAPACITY> state=<STATE> on each poll.\n"
+            "target=<TARGET> capacity=<CAPACITY> state=<STATE> governor=<GOVERNOR> "
+            "epp=<EPP> on each poll.\n"
             "  -V, --version   Print the version.\n"
             "  -h, --help      Print this help.\n",
             help_result.stdout,
@@ -249,7 +269,7 @@ class CliTests(FakeSysfs):
             with self.subTest(option=option):
                 version_result = self.run_cli(option)
                 self.assertEqual(0, version_result.returncode)
-                self.assertEqual("t2saild 0.1.1\n", version_result.stdout)
+                self.assertEqual("t2saild 0.1.2\n", version_result.stdout)
 
     def test_options_are_accepted_only_before_operands(self):
         for option in ("-v", "--verbose"):
@@ -259,7 +279,7 @@ class CliTests(FakeSysfs):
             self.assertEqual(0, result.returncode)
             self.assertIn(
                 "record=poll min=77 max=83 limit=84 target=84 capacity=50 "
-                "state=charging",
+                "state=charging governor=performance epp=balance_performance",
                 result.stdout,
             )
         for args in (("77", "--verbose"), ("77", "--help"), ("77", "-V")):
@@ -338,6 +358,21 @@ class CliTests(FakeSysfs):
             [], self.cat_calls(self.cpufreq / "scaling_available_governors")
         )
         self.assertEqual([], self.cat_calls(self.cpufreq / "scaling_governor"))
+        for policy in ("policy0", "policy2"):
+            self.assertEqual(
+                [],
+                self.cat_calls(
+                    self.epp_root
+                    / policy
+                    / "energy_performance_available_preferences"
+                ),
+            )
+            self.assertEqual(
+                [],
+                self.cat_calls(
+                    self.epp_root / policy / "energy_performance_preference"
+                ),
+            )
         self.assertNotIn("setprofile", result.stdout)
 
     def test_bclm_only_signals_restore_limit_without_governor_activity(self):
@@ -448,7 +483,6 @@ class StartupAndStateTests(FakeSysfs):
         self.assertIn("record=startup", process.stdout.readline())
         for _ in range(3):
             self.assertIn("record=poll", process.stdout.readline())
-        self.assertIn("state=discharging", process.stdout.readline())
         self.assertEqual(
             "record=setprofile from=performance target=powersave streak=5\n",
             process.stdout.readline(),
@@ -457,8 +491,10 @@ class StartupAndStateTests(FakeSysfs):
             "fake-cpupower frequency-set -g powersave\n",
             process.stdout.readline(),
         )
+        triggering_poll = process.stdout.readline()
+        self.assertIn("record=poll", triggering_poll)
+        self.assertIn("state=discharging", triggering_poll)
         self.write_status("Charging\n")
-        restored_poll = process.stdout.readline()
         self.assertEqual(
             "record=setprofile from=powersave target=performance streak=0\n",
             process.stdout.readline(),
@@ -467,6 +503,7 @@ class StartupAndStateTests(FakeSysfs):
             "fake-cpupower frequency-set -g performance\n",
             process.stdout.readline(),
         )
+        restored_poll = process.stdout.readline()
         self.write_status("Discharging\n")
         later_polls = [process.stdout.readline() for _ in range(4)]
         stdout, stderr = process.communicate(timeout=8)
@@ -626,6 +663,347 @@ class StartupAndStateTests(FakeSysfs):
         self.assertEqual([], self.governor_calls())
         self.assertNotIn("record=setprofile", result.stdout)
 
+    def test_plain_profiles_never_touch_epp(self):
+        result = self.run_daemon(profile="performance", batprofile="powersave")
+        self.assert_clean_exit(result)
+        for policy in ("policy0", "policy2"):
+            self.assertEqual(
+                [],
+                self.cat_calls(
+                    self.epp_root
+                    / policy
+                    / "energy_performance_available_preferences"
+                ),
+            )
+            self.assertEqual(
+                [],
+                self.cat_calls(
+                    self.epp_root / policy / "energy_performance_preference"
+                ),
+            )
+        self.assertNotIn("setprofile-epp", result.stdout)
+
+    def test_available_governor_epp_pairings_are_not_judged(self):
+        for policy in ("policy0", "policy2"):
+            self.write(
+                self.epp_root
+                / policy
+                / "energy_performance_available_preferences",
+                "balance_performance balance_power performance power\n",
+            )
+        for profile, initial_governor in (
+            ("performance:performance", "powersave"),
+            ("performance:power", "powersave"),
+            ("powersave:performance", "performance"),
+            ("powersave:balance_power", "performance"),
+        ):
+            with self.subTest(profile=profile):
+                governor, epp = profile.split(":")
+                self.write(
+                    self.cpufreq / "scaling_governor",
+                    f"{initial_governor}\n",
+                )
+                for policy in ("policy0", "policy2"):
+                    self.write(
+                        self.epp_root
+                        / policy
+                        / "energy_performance_preference",
+                        "balance_performance\n",
+                    )
+                result = self.run_daemon(profile=profile, batprofile=profile)
+                self.assert_clean_exit(result)
+                self.assertEqual(
+                    [],
+                    [
+                        line
+                        for line in result.stderr.splitlines()
+                        if "warning" in line.lower()
+                    ],
+                )
+                lines = result.stdout.splitlines()
+                governor_record = (
+                    f"record=setprofile from={initial_governor} "
+                    f"target={governor} streak=0"
+                )
+                command = f"fake-cpupower frequency-set -g {governor}"
+                epp_records = [
+                    next(
+                        line
+                        for line in lines
+                        if line.startswith(
+                            "record=setprofile-epp "
+                            f"profile={profile} policy={policy}"
+                        )
+                    )
+                    for policy in ("policy0", "policy2")
+                ]
+                self.assertLess(
+                    lines.index(governor_record), lines.index(command)
+                )
+                self.assertLess(
+                    lines.index(command), lines.index(epp_records[0])
+                )
+                self.assertLess(
+                    lines.index(epp_records[0]), lines.index(epp_records[1])
+                )
+                self.assertEqual(
+                    [f"{epp}\n", f"{epp}\n"],
+                    [
+                        (
+                            self.epp_root
+                            / policy
+                            / "energy_performance_preference"
+                        ).read_text()
+                        for policy in ("policy0", "policy2")
+                    ],
+                )
+
+    def test_verbose_poll_reports_fresh_cpu0_observations(self):
+        result = self.run_daemon(verbose=True)
+        self.assert_clean_exit(result)
+        self.assertIn(
+            "record=poll min=77 max=83 limit=76 target=76 capacity=84 "
+            "state=sailing governor=performance epp=balance_performance",
+            result.stdout,
+        )
+
+    def test_invalid_cpu0_observations_are_unavailable_and_nonfatal(self):
+        for path, value, field in (
+            (self.cpufreq / "scaling_governor", "", "governor"),
+            (self.cpufreq / "energy_performance_preference", "a\nb\n", "epp"),
+        ):
+            with self.subTest(field=field):
+                self.write(self.cpufreq / "scaling_governor", "performance\n")
+                self.write(
+                    self.cpufreq / "energy_performance_preference",
+                    "balance_performance\n",
+                )
+                self.write(path, value)
+                result = self.run_daemon(verbose=True)
+                self.assert_clean_exit(result)
+                self.assertIn(f"{field}=unavailable", result.stdout)
+
+    def test_explicit_verbose_poll_reports_post_correction_cpu0_state(self):
+        result = self.run_daemon(
+            verbose=True,
+            profile="powersave:balance_power",
+            batprofile="powersave:balance_power",
+        )
+        self.assert_clean_exit(result)
+        self.assertIn(
+            "record=poll min=77 max=83 limit=76 target=76 capacity=84 "
+            "state=sailing governor=powersave epp=balance_power",
+            result.stdout,
+        )
+        lines = result.stdout.splitlines()
+        poll = next(line for line in lines if line.startswith("record=poll"))
+        self.assertLess(
+            lines.index(
+                "record=setprofile from=performance target=powersave streak=0"
+            ),
+            lines.index("fake-cpupower frequency-set -g powersave"),
+        )
+        self.assertLess(
+            lines.index("fake-cpupower frequency-set -g powersave"),
+            lines.index(poll),
+        )
+        for policy in ("policy0", "policy2"):
+            self.assertLess(
+                lines.index(
+                    "record=setprofile-epp profile=powersave:balance_power "
+                    f"policy={policy} from=balance_performance "
+                    "target=balance_power streak=0"
+                ),
+                lines.index(poll),
+            )
+        self.assertEqual(
+            "balance_power\n",
+            (
+                self.epp_root / "policy0" / "energy_performance_preference"
+            ).read_text(),
+        )
+
+    def test_verbose_bclm_only_observes_cpu0_without_cpu_dependencies(self):
+        self.cpupower.unlink()
+        result = self.run_daemon(verbose=True, path_only=True)
+        self.assert_clean_exit(result)
+        self.assertIn(
+            "governor=performance epp=balance_performance", result.stdout
+        )
+        self.assertEqual([], self.governor_calls())
+
+    def test_quiet_mode_does_not_read_cpu0_observations(self):
+        (self.cpufreq / "scaling_governor").unlink()
+        (self.cpufreq / "energy_performance_preference").unlink()
+        result = self.run_daemon(verbose=False, path_only=True)
+        self.assert_clean_exit(result)
+        self.assertNotIn("governor=", result.stdout)
+        self.assertNotIn(" epp=", result.stdout)
+
+    def test_composite_profile_preflights_and_applies_all_policies(self):
+        self.write(self.cpufreq / "scaling_governor", "performance\n")
+        result = self.run_daemon(
+            profile="powersave:balance_power",
+            batprofile="powersave:balance_power",
+        )
+        self.assert_clean_exit(result)
+        self.assertEqual(["frequency-set -g powersave"], self.governor_calls())
+        self.assertEqual(
+            ["balance_power\n", "balance_power\n"],
+            [
+                (
+                    self.epp_root / policy / "energy_performance_preference"
+                ).read_text()
+                for policy in ("policy0", "policy2")
+            ],
+        )
+        self.assertIn(
+            "record=setprofile-epp profile=powersave:balance_power "
+            "policy=policy0 from=balance_performance target=balance_power streak=0",
+            result.stdout,
+        )
+        self.assertIn(
+            "record=setprofile-epp profile=powersave:balance_power "
+            "policy=policy2 from=balance_performance target=balance_power streak=0",
+            result.stdout,
+        )
+        lines = result.stdout.splitlines()
+        self.assertLess(
+            lines.index(
+                "record=setprofile from=performance target=powersave streak=0"
+            ),
+            lines.index("fake-cpupower frequency-set -g powersave"),
+        )
+        self.assertLess(
+            lines.index("fake-cpupower frequency-set -g powersave"),
+            lines.index(
+                "record=setprofile-epp profile=powersave:balance_power "
+                "policy=policy0 from=balance_performance target=balance_power streak=0"
+            ),
+        )
+
+    def test_composite_epp_only_mismatch_is_corrected(self):
+        self.write(self.cpufreq / "scaling_governor", "powersave\n")
+        result = self.run_daemon(
+            profile="powersave:balance_power",
+            batprofile="powersave:balance_power",
+        )
+        self.assert_clean_exit(result)
+        self.assertEqual([], self.governor_calls())
+        self.assertIn("record=setprofile-epp", result.stdout)
+
+    def test_composite_equality_does_not_mutate(self):
+        for policy in ("policy0", "policy2"):
+            self.write(
+                self.epp_root / policy / "energy_performance_preference",
+                "balance_power\n",
+            )
+        self.write(self.cpufreq / "scaling_governor", "powersave\n")
+        result = self.run_daemon(
+            profile="powersave:balance_power",
+            batprofile="powersave:balance_power",
+        )
+        self.assert_clean_exit(result)
+        self.assertEqual([], self.governor_calls())
+        self.assertNotIn("setprofile-epp", result.stdout)
+
+    def test_epp_suffix_validation_and_missing_support_happen_before_bclm(self):
+        for profile, batprofile in (
+            ("powersave:", "powersave"),
+            ("powersave:balance_power:extra", "powersave"),
+            ("powersave:balance_power", "performance:"),
+        ):
+            with self.subTest(profile=profile, batprofile=batprofile):
+                result = self.run_daemon(profile=profile, batprofile=batprofile)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("80\n", self.limit.read_text())
+                self.assertEqual([], self.governor_calls())
+        for policy in ("policy0", "policy2"):
+            self.write(
+                self.epp_root
+                / policy
+                / "energy_performance_available_preferences",
+                "balance_performance\n",
+            )
+        unsupported_result = self.run_daemon(
+            profile="powersave:balance_power", batprofile="powersave"
+        )
+        self.assertNotEqual(0, unsupported_result.returncode)
+        self.assertEqual("80\n", self.limit.read_text())
+        self.assertEqual([], self.governor_calls())
+
+        for policy in ("policy0", "policy2"):
+            (self.epp_root / policy).rename(self.epp_root / f"missing-{policy}")
+        self.cpufreq.unlink()
+        self.cpufreq.mkdir()
+        self.write(
+            self.cpufreq / "scaling_available_governors",
+            "performance powersave\n",
+        )
+        self.write(self.cpufreq / "scaling_governor", "performance\n")
+        plain_result = self.run_daemon(
+            profile="performance", batprofile="powersave"
+        )
+        self.assert_clean_exit(plain_result)
+        self.write(self.limit, "80\n")
+        composite_result = self.run_daemon(
+            profile="powersave:balance_power",
+            batprofile="powersave:balance_power",
+        )
+        self.assertNotEqual(0, composite_result.returncode)
+        self.assertEqual("80\n", self.limit.read_text())
+
+    def test_composite_cleanup_restores_normal_profile_epp_without_record(self):
+        self.write(self.cpufreq / "scaling_governor", "performance\n")
+        self.write(self.status, "")
+        result = self.run_daemon(
+            profile="powersave:balance_power",
+            batprofile="powersave:balance_performance",
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(
+            "powersave\n", (self.cpufreq / "scaling_governor").read_text()
+        )
+        for policy in ("policy0", "policy2"):
+            self.assertEqual(
+                "balance_power\n",
+                (
+                    self.epp_root / policy / "energy_performance_preference"
+                ).read_text(),
+            )
+        self.assertNotIn("record=setprofile-epp", result.stdout)
+
+    def test_epp_write_failure_still_restores_bclm(self):
+        preference = self.epp_root / "policy0" / "energy_performance_preference"
+        cat = self.utility_bin / "cat"
+        cat_script = cat.read_text()
+        self.write(
+            cat,
+            cat_script.replace(
+                "exec ",
+                f"""case \"$1\" in
+  *energy_performance_preference)
+  if [ \"$1\" = \"{preference}\" ]; then
+    printf 'balance_performance\\n'
+    rm -f \"$1\"
+    mkdir \"$1\"
+    exit 0
+  fi
+  ;;
+esac
+exec """,
+                1,
+            ),
+        )
+        result = self.run_daemon(
+            profile="powersave:balance_power",
+            batprofile="powersave:balance_power",
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("EPP write failed", result.stderr)
+        self.assertEqual("100\n", self.limit.read_text())
+        self.assertIn("record=cleanup target=100 limit=100", result.stdout)
+
     def test_setprofile_startup_is_unconditional_and_ordered_before_command(
         self,
     ):
@@ -710,8 +1088,6 @@ exec """,
         self.assertIn("state=discharging", second_poll)
         self.assertEqual([], self.governor_calls())
 
-        fourth_poll = process.stdout.readline()
-        self.assertIn("record=poll", fourth_poll)
         self.assertEqual(
             "record=setprofile from=powersave target=performance streak=4\n",
             process.stdout.readline(),
@@ -720,9 +1096,9 @@ exec """,
             "fake-cpupower frequency-set -g performance\n",
             process.stdout.readline(),
         )
+        fourth_poll = process.stdout.readline()
+        self.assertIn("record=poll", fourth_poll)
 
-        fifth_poll = process.stdout.readline()
-        self.assertIn("record=poll", fifth_poll)
         self.assertEqual(
             "record=setprofile from=performance target=powersave streak=5\n",
             process.stdout.readline(),
@@ -731,6 +1107,8 @@ exec """,
             "fake-cpupower frequency-set -g powersave\n",
             process.stdout.readline(),
         )
+        fifth_poll = process.stdout.readline()
+        self.assertIn("record=poll", fifth_poll)
         later_poll = process.stdout.readline()
         self.assertIn("record=poll", later_poll)
         stdout, stderr = process.communicate(timeout=8)
@@ -978,7 +1356,7 @@ exec """,
         )
         self.assertIn(
             "record=poll min=77 max=83 limit=76 target=76 capacity=84 "
-            "state=sailing",
+            "state=sailing governor=performance epp=balance_performance",
             result.stdout,
         )
 
@@ -1005,7 +1383,7 @@ exec """,
         )
         self.assertEqual(
             "record=poll min=77 max=83 limit=84 target=84 capacity=50 "
-            "state=charging\n",
+            "state=charging governor=performance epp=balance_performance\n",
             first_poll,
         )
         self.write_charge(5773000, 6829000)
@@ -1059,7 +1437,8 @@ exec """,
         self.write(self.limit, "77\n")
         changed_poll = process.stdout.readline()
         self.assertIn(
-            "record=poll min=77 max=83 limit=77 target=84 capacity=50 state=charging",
+            "record=poll min=77 max=83 limit=77 target=84 capacity=50 state=charging "
+            "governor=performance epp=balance_performance",
             changed_poll,
         )
         self.assertEqual("77\n", self.limit.read_text())
@@ -1102,7 +1481,7 @@ exec """,
         )
         self.assertEqual(
             "record=poll min=77 max=83 limit=76 target=76 capacity=84 "
-            "state=sailing\n",
+            "state=sailing governor=performance epp=balance_performance\n",
             first_poll,
         )
         self.write(self.limit, "77\n")
@@ -1245,7 +1624,8 @@ exec """,
                 )
                 self.assertEqual(
                     f"record=poll min={minimum} max={maximum} limit={minimum - 1} "
-                    f"target={minimum - 1} capacity={startup_capacity} state=sailing\n",
+                    f"target={minimum - 1} capacity={startup_capacity} state=sailing "
+                    "governor=performance epp=balance_performance\n",
                     first_poll,
                 )
                 self.write_charge(*boundary_charge)
@@ -1259,7 +1639,13 @@ exec """,
                 ]
                 self.assertTrue(later_polls)
                 self.assertTrue(
-                    all(line.endswith("state=sailing") for line in later_polls)
+                    all(
+                        line.endswith(
+                            "state=sailing governor=performance "
+                            "epp=balance_performance"
+                        )
+                        for line in later_polls
+                    )
                 )
                 self.assertEqual("100\n", self.limit.read_text())
 
@@ -1273,13 +1659,13 @@ exec """,
         )
         self.assertEqual(
             "record=poll min=77 max=83 limit=84 target=84 capacity=50 "
-            "state=charging\n",
+            "state=charging governor=performance epp=balance_performance\n",
             process.stdout.readline(),
         )
         self.write(self.battery / "charge_now", "4233980\n")
         self.assertEqual(
             "record=poll min=77 max=83 limit=84 target=84 capacity=62 "
-            "state=charging\n",
+            "state=charging governor=performance epp=balance_performance\n",
             process.stdout.readline(),
         )
         self.write(self.battery / "charge_now", "3414500\n")
@@ -1408,7 +1794,7 @@ class DiscoveryAndIoTests(FakeSysfs):
         )
         self.assertEqual(
             "record=poll min=77 max=83 limit=84 target=84 capacity=50 "
-            "state=charging\n",
+            "state=charging governor=performance epp=balance_performance\n",
             process.stdout.readline(),
         )
         (self.battery / "charge_now").unlink()
@@ -1452,7 +1838,7 @@ class DiscoveryAndIoTests(FakeSysfs):
         )
         self.assertEqual(
             "record=poll min=77 max=83 limit=84 target=84 capacity=50 "
-            "state=charging\n",
+            "state=charging governor=performance epp=balance_performance\n",
             process.stdout.readline(),
         )
         self.limit.unlink()
@@ -1507,8 +1893,8 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("OPENRC_CONFDIR", makefile)
         self.assertIn("t2saild_min=77", confd)
         self.assertIn("t2saild_max=83", confd)
-        self.assertIn("t2saild_profile=performance", confd)
-        self.assertIn("t2saild_batprofile=powersave", confd)
+        self.assertIn("t2saild_profile=performance:performance", confd)
+        self.assertIn("t2saild_batprofile=powersave:balance_power", confd)
         self.assertIn('t2saild_args=""', confd)
         self.assertIn('t2saild_args="--verbose"', confd)
         self.assertIn("Capacity is the sensor", confd)

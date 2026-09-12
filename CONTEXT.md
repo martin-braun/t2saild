@@ -37,9 +37,9 @@ runtime evidence; unknown claims stay marked `unknown`.
 `/bin/sh` daemon for Linux on Apple T2 hardware. It maintains derived usable
 charge capacity inside a caller-supplied MIN/MAX window and uses
 battery-charge-limit (BCLM) as its actuator/readback interface. In explicit-
-profile mode it selects CPU governor profiles from the selected Battery's
-one-line `status`; omitted profiles disable governor management. OpenRC is the
-supported service manager.
+profile mode it selects CPU governor profiles, with optional EPP preferences,
+from the selected Battery's one-line `status`; omitted profiles disable CPU
+management. OpenRC is the supported service manager.
 
 Users and owners:
 
@@ -64,13 +64,15 @@ configuration, user-facing full-charge actions, and an application PID file.
 
 ### Present implementation
 
-- `t2saild` is an executable POSIX `/bin/sh` script, version `0.1.1`. It runs in
+- `t2saild` is an executable POSIX `/bin/sh` script, version `0.1.2`. It runs in
   the foreground as one process and uses no Bash, Python, or alternate runtime.
 - The public options are `-V`/`--version`, `-v`/`--verbose`, and `-h`/`--help`.
   The invocation is `MAX MIN [PROFILE BATPROFILE]`; no named threshold option
   exists. Two operands select BCLM-only mode; the profile operands are optional
-  only as a pair, and omission disables governor management. Profiles have no
-  implicit defaults.
+  only as a pair, and omission disables CPU management. Profiles have no
+  implicit defaults and use `GOVERNOR[:EPP]`; any complete available EPP token
+  may pair with any complete available governor token. Plain profiles are
+  governor-only; composites explicitly include EPP.
 - Threshold validation uses direct quoted POSIX `test` integer comparisons:
   `[ "$minimum" -ge 20 ]`, `[ "$minimum" -lt "$maximum" ]`, and
   `[ "$maximum" -le 99 ]`. A failed comparison invalidates the operands; no
@@ -110,12 +112,14 @@ configuration, user-facing full-charge actions, and an application PID file.
   the new BCLM target before committing the new state. A changed BCLM current
   limit alone does not cause a transition or repair. It does not rediscover
   interfaces. Each poll orders current-limit validation, fresh capacity and
-  hysteresis (including any target write/readback), status/debounce, records,
-  then, in explicit-profile mode, governor inspection and conditional profile
-  change/readback.
+  hysteresis (including any target write/readback), status/debounce, transition
+  records, explicit-profile correction, and verbose observation/poll output.
 - Successful startup emits a stable `record=startup`; verbose polling emits a
-  complete `record=poll`; every transition emits a complete `record=transition`
-  even without verbose mode. A no-transition verbose poll reports freshly read
+  `record=poll` with its existing six fields followed by fresh nonfatal
+  `governor` and `epp` observations; every transition emits a complete
+  `record=transition` even without verbose mode. Observation values are current
+  cpu0 sysfs values; invalid, missing, unreadable, empty, or multiline values
+  become `unavailable`. A no-transition verbose poll reports freshly read
   current BCLM in `limit`; startup `limit`, transition `post_limit`, and cleanup
   `limit` report actual validated post-write readbacks. Records keep `min` as
   logical MIN; sailing target and limit values are the physical BCLM `MIN-1`,
@@ -131,44 +135,55 @@ configuration, user-facing full-charge actions, and an application PID file.
   hysteresis, BCLM, writes, readbacks, or transition `from`/`to`. The endpoint
   is guaranteed one-line; multiline defensive fallback is not an active
   requirement.
-- In explicit-profile mode, CPU control uses the fixed `cpu0` cpufreq paths and
-  requires `cpupower` in `PATH`. Before the first BCLM write, startup validates
-  the available-governor token list and current governor. After the startup
-  record, and after each poll's transition/poll records, each sample rereads the
-  current governor. A mismatch emits exactly
-  `record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` immediately
-  before attempting `cpupower frequency-set -g TARGET`; this records an attempt,
-  not success. `CURRENT` is the validated governor read, `TARGET` is the command
-  target, and `streak` is the saturated Discharging decision streak. The record
-  is emitted on attempted commands in quiet mode too. Equality emits neither the
-  record nor the command; governor-read or validation failure emits no record.
-  Exact `Discharging` samples one through four, counting startup, repair drift
-  toward PROFILE; sample five and later repair toward BATPROFILE. Failure is
-  fatal. In explicit-profile mode, cleanup independently attempts configured
-  PROFILE restoration and BCLM=100 restoration/readback; either failure is
-  diagnostic and makes the exit nonzero. BCLM-only mode performs no governor
-  inspection or cleanup and restores only BCLM=100. Cleanup does not save or
-  restore the launch-time governor.
+  - In explicit-profile mode, CPU control uses the fixed `cpu0` cpufreq paths
+    and requires `cpupower` in `PATH`. Before the first BCLM write, startup
+    validates the available-governor token list, current governor, and every
+    configured EPP against every affected policy. Plain profiles perform zero
+    EPP I/O. After the startup record, and before each verbose poll record, each
+    sample rereads the current governor. A mismatch emits exactly
+    `record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` immediately
+    before attempting `cpupower frequency-set -g TARGET`; this records an
+    attempt, not success. `CURRENT` is the validated governor read, `TARGET` is
+    the command target, and `streak` is the saturated Discharging decision
+    streak. The record is emitted on attempted commands in quiet mode too.
+    Equality emits neither the record nor the command; governor-read or
+    validation failure emits no record. Governor verification precedes
+    all-policy EPP correction. Each runtime EPP mismatch emits exactly
+    `record=setprofile-epp profile=<TARGET_PROFILE> policy=<POLICY>
+   from=<CURRENT_EPP> target=<TARGET_EPP> streak=<0..5>`
+    immediately before its write; every configured policy is read back and
+    verified. Exact `Discharging` samples one through four, counting startup,
+    repair toward PROFILE; sample five and later repair toward BATPROFILE.
+    Failure is fatal. In explicit-profile mode, cleanup independently attempts
+    configured PROFILE restoration, including EPP for a composite PROFILE,
+    without runtime setprofile-epp records, and BCLM=100 restoration/readback;
+    either failure is diagnostic and makes the exit nonzero. BCLM-only mode
+    performs no CPU control inspection or cleanup and restores only BCLM=100.
+    Cleanup does not save or restore the launch-time governor. Outside
+    explicit-profile control, verbose polls may still observe cpu0 governor/EPP
+    nonfatally; this does not enable CPU validation, mutation, attempt records,
+    dependencies, or cleanup.
 - The runtime uses lowercase variables and exactly one `cleanup` function. An
   `EXIT` trap is installed before the first BCLM control write; SIGINT and
   SIGTERM exit normally, then the trap performs cleanup. Explicit-profile
-  cleanup independently attempts configured PROFILE restoration and directly
-  writes BCLM=100 with verified readback; BCLM-only cleanup writes only
-  BCLM=100. Successful restoration emits `record=cleanup`; write, readback,
-  state, failure, and shutdown outcomes are written through the existing output
-  routing. No hardware timing/order or external logger delivery/order is
-  claimed; logger delivery and persistence remain unknown.
+  cleanup independently attempts configured PROFILE restoration, including any
+  configured EPP restoration, and directly writes BCLM=100 with verified
+  readback; BCLM-only cleanup writes only BCLM=100. Successful restoration emits
+  `record=cleanup`; write, readback, state, failure, and shutdown outcomes are
+  written through the existing output routing. No hardware timing/order or
+  external logger delivery/order is claimed; logger delivery and persistence
+  remain unknown.
 - `t2saild.initd` invokes `/usr/bin/t2saild` through foreground
   `supervise-daemon`. `t2saild.confd` supplies `t2saild_max=83`,
-  `t2saild_min=77`, `t2saild_profile=performance`,
-  `t2saild_batprofile=powersave`, and optional `t2saild_args`; forwarding order
-  is `MAX MIN PROFILE BATPROFILE`.
+  `t2saild_min=77`, `t2saild_profile=performance:performance`,
+  `t2saild_batprofile=powersave:balance_power`, and optional `t2saild_args`;
+  forwarding order is `MAX MIN PROFILE BATPROFILE`.
 - OpenRC logger directives route stdout to
   `/usr/bin/logger -t t2saild -p
   daemon.info` and stderr to
   `/usr/bin/logger -t t2saild -p daemon.err`.
 - `Makefile` installs the executable, init script, and `conf.d` file with modes
-  0700, 0755, and 0644. `PKGBUILD` declares package version `0.1.1-1`, local
+  0700, 0755, and 0644. `PKGBUILD` declares package version `0.1.2-1`, local
   sources, `linux-t2`, `findutils`, `util-linux`, and `cpupower` dependencies,
   and the `conf.d` file as a backup.
 - `tests/test_t2saild.py` defines standard-library subprocess tests for CLI
@@ -229,12 +244,13 @@ logger delivery, and package output are not verified.
    immediately, while every other nonempty one-line value logs the current
    controller state. Only explicit-profile mode uses the status to select
    `profile` for its first four consecutive samples and `batprofile` from sample
-   five onward. It emits any transition record and then the poll record when
-   verbose in both modes. In explicit-profile mode, it then reads the current
-   governor, emits the exact conditional setprofile attempt record immediately
-   before a mismatched `cpupower frequency-set -g TARGET` attempt, and verifies
-   same-path readback. Quiet polls still emit that attempt record; equality and
-   governor-read failure do not. Status failures are fatal in both modes;
+   five onward. It emits any transition record, then in explicit-profile mode
+   corrects and verifies the selected profile, and finally emits the enriched
+   poll record when verbose in either mode. It reads the current governor before
+   a mismatched `cpupower frequency-set -g TARGET` attempt and verifies
+   same-path readback; configured EPP is then validated, written, and read back
+   for every affected policy. Quiet polls still emit attempt records; equality
+   and governor-read failure do not. Status failures are fatal in both modes;
    governor failures are fatal only in explicit-profile mode. The private test
    seam supplies a fake root, finite poll count, and zero delay. The root is
    canonicalized before UID gating; only a canonical root other than `/sys`
@@ -278,10 +294,10 @@ logger delivery, and package output are not verified.
   from the exactly two-value controller: a fresh exact `Discharging` status read
   can emit `discharging`, while every other nonempty one-line value emits the
   current controller state. In explicit-profile mode, the same status selects
-  the CPU governor; it never affects charge policy. Handled explicit-profile
-  cleanup restores configured PROFILE and BCLM=100 independently; BCLM-only
-  cleanup restores only BCLM=100. Neither mode saves or restores the launch-time
-  governor.
+  the CPU profile, including any configured EPP; it never affects charge policy.
+  Handled explicit-profile cleanup restores configured PROFILE and BCLM=100
+  independently; BCLM-only cleanup restores only BCLM=100. Neither mode saves or
+  restores the launch-time governor.
 
 ## 4. Interfaces
 
@@ -299,24 +315,32 @@ rejected before mutation.
 
 Supported options are exactly:
 
-- `-V` and `--version`: print `t2saild 0.1.1` and exit successfully;
-- `-v` and `--verbose`: print complete `record=poll` records with `min`, `max`,
-  `limit`, `target`, `capacity`, and `state`; every transition record is printed
-  regardless of verbose mode;
+- `-V` and `--version`: print `t2saild 0.1.2` and exit successfully;
+- `-v` and `--verbose`: print complete `record=poll` records with the existing
+  six fields followed by fresh nonfatal cpu0 `governor` and `epp` observations;
+  every transition record is printed regardless of verbose mode;
 - `-h` and `--help`: print usage and exit successfully. Help text is
   daemon-owned; operator documentation carries the logical-MAX versus physical
   BCLM=MAX+1 distinction without editing the daemon help surface.
 
-In explicit-profile mode, each supplied profile must equal a complete token in
-the available-governor list. The daemon requires `cpupower` in `PATH`, reads the
-current governor after the startup record and after each poll's records, skips
-the command on equality, and otherwise emits exactly
-`record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` immediately
-before attempting `cpupower frequency-set -g TARGET`, followed by same-path
-readback. The record means attempt, not success, and remains emitted for an
-attempt in quiet mode. No record is emitted on equality or governor-read
-failure. Handled explicit-profile cleanup restores configured PROFILE; BCLM-only
-cleanup restores only BCLM=100. Neither mode restores the launch-time governor.
+In explicit-profile mode, each supplied profile uses `GOVERNOR[:EPP]`. Plain
+profiles are governor-only; any complete EPP token available in every affected
+policy may pair with any complete available governor token. Each governor must
+equal a complete token in the available-governor list. The daemon requires
+`cpupower` in `PATH`, reads the current governor after the startup record and
+before each enriched poll record, skips the command on equality, and otherwise
+emits exactly `record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>`
+immediately before attempting `cpupower frequency-set -g TARGET`, followed by
+same-path readback. Governor verification precedes EPP correction. Configured
+EPP is validated in every affected policy, processed lexically, written only on
+mismatch, and read back for every policy. The exact EPP attempt record is
+`record=setprofile-epp profile=<TARGET_PROFILE> policy=<POLICY>
+from=<CURRENT_EPP> target=<TARGET_EPP> streak=<0..5>`.
+The records mean attempts, not success, and remain emitted for attempts in quiet
+mode. No record is emitted on equality or read/validation failure. Handled
+explicit-profile cleanup restores configured PROFILE, including composite EPP;
+BCLM-only cleanup restores only BCLM=100. Neither mode restores the launch-time
+governor.
 
 Unknown options, missing operands, extra operands, malformed thresholds, and
 named threshold options fail nonzero with a diagnostic. Help and version do not
@@ -330,14 +354,14 @@ a production CLI or operator environment interface.
 
 ### Hardware interfaces
 
-| Interface     | Local truth                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| BCLM          | First `battery_charge_limit` path below `/sys/devices`; the exact path is the upper-charge actuator/readback interface, and every control write is read back and validated. Charging targets MAX+1; sailing targets MIN-1.                                                                                                                                                                                                                                                                                                                 |
-| Battery       | First entry whose directly read `type` is `Battery`; each sample rereads non-negative decimal `charge_now` and positive `charge_full`, requiring `charge_now <= charge_full`, then derives usable charge capacity for policy. `status` is read once per startup or poll sample and always controls logged state: exact `Discharging` logs immediately, while other nonempty values log the controller state. Only explicit-profile mode uses PROFILE for samples 1-4 and BATPROFILE from sample 5; other nonempty values reset to PROFILE. |
-| CPU governor  | Explicit-profile mode only: fixed `cpu0` cpufreq paths. After startup/poll records, a mismatch emits `record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` immediately before the `cpupower` attempt; the same `scaling_governor` path is read back and must match. BCLM-only mode has no governor access.                                                                                                                                                                                                                      |
-| Records       | Stable `record=startup` and verbose `record=poll` use `min`, `max`, `limit`, `target`, `capacity`, `state`; unconditional `record=transition` adds `from`, `to`, `pre_limit`, and `post_limit`; cleanup reports `target=100` and `limit`; a mismatched governor adds only the exact conditional setprofile attempt record. Logged `state` may be `charging`, `sailing`, or exact-status-derived `discharging`; transition `from`/`to` remain controller states.                                                                            |
-| Signals       | SIGINT and SIGTERM cause normal exit; one `EXIT` trap invokes cleanup and handlers perform no I/O.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Runtime state | Process-local `charging` or `sailing`; selected paths are retained; no PID, prior-limit, launch-governor, or AC-state persistence exists.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Interface        | Local truth                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| BCLM             | First `battery_charge_limit` path below `/sys/devices`; the exact path is the upper-charge actuator/readback interface, and every control write is read back and validated. Charging targets MAX+1; sailing targets MIN-1.                                                                                                                                                                                                                                                                                                                 |
+| Battery          | First entry whose directly read `type` is `Battery`; each sample rereads non-negative decimal `charge_now` and positive `charge_full`, requiring `charge_now <= charge_full`, then derives usable charge capacity for policy. `status` is read once per startup or poll sample and always controls logged state: exact `Discharging` logs immediately, while other nonempty values log the controller state. Only explicit-profile mode uses PROFILE for samples 1-4 and BATPROFILE from sample 5; other nonempty values reset to PROFILE. |
+| CPU governor/EPP | Explicit-profile control uses fixed `cpu0` governor paths plus every lexical `policy*` EPP path. Any complete available governor/EPP pairing is valid; plain profiles perform zero EPP I/O. Governor control/readback precedes all-policy EPP correction/readback. Verbose polls may observe cpu0 governor/EPP in either mode, nonfatally, without enabling control.                                                                                                                                                                       |
+| Records          | Stable `record=startup` and verbose `record=poll` use `min`, `max`, `limit`, `target`, `capacity`, `state`; poll appends fresh `governor` and `epp` observations; unconditional `record=transition` adds `from`, `to`, `pre_limit`, and `post_limit`; cleanup reports `target=100` and `limit`; runtime governor and EPP mismatches add only their exact conditional attempt records. Logged `state` may be `charging`, `sailing`, or exact-status-derived `discharging`; transition `from`/`to` remain controller states.                 |
+| Signals          | SIGINT and SIGTERM cause normal exit; one `EXIT` trap invokes cleanup and handlers perform no I/O.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Runtime state    | Process-local `charging` or `sailing`; selected paths are retained; no PID, prior-limit, launch-governor, or AC-state persistence exists.                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 ### Service and files
 
@@ -373,8 +397,8 @@ no network, background, daemonization, or supervisor pidfile setting.
 3. It selects the first BCLM and first `type=Battery` entry, directly reads and
    validates current limit and one current-charge sample, and selects `charging`
    below MAX or `sailing` at or above MAX using derived usable charge capacity.
-   In explicit-profile mode, CPU governor preflight completes before initial
-   BCLM control; BCLM-only mode skips it.
+   In explicit-profile mode, CPU governor and any configured all-policy EPP
+   preflight completes before initial BCLM control; BCLM-only mode skips it.
 4. It directly writes BCLM=MAX+1 in charging or BCLM=MIN-1 in sailing, then
    reads back and validates the same path. It reads selected-Battery `status`
    once; status always controls logged state: exact `Discharging` logs
@@ -384,19 +408,23 @@ no network, background, daemonization, or supervisor pidfile setting.
    nonempty one-line value resets the count and selects PROFILE. In
    explicit-profile mode, it then emits the exact setprofile attempt record
    immediately before a mismatched governor command and verifies the selected
-   governor. Equality and governor-read failure emit no setprofile record.
-   BCLM-only mode performs no governor activity.
+   governor, then corrects and verifies configured EPP on every affected policy.
+   Equality and governor-read failure emit no setprofile record. BCLM-only mode
+   performs no CPU control activity; verbose observation remains nonfatal.
 5. It polls once per second on the retained paths. Each cycle reads and
    validates current limit, rereads `charge_now` and `charge_full`, applies
    strict capacity hysteresis and any transition write/readback, reads `status`
-   once and updates its debounce, emits any transition record and then the poll
-   record when verbose. In explicit-profile mode it then reads the governor and
-   on mismatch emits the exact setprofile attempt record immediately before
-   `cpupower`, with same-path readback. Quiet polls still emit the setprofile
-   record when a command is attempted; equality and governor-read failure do
-   not. BCLM-only mode skips all governor activity. It does not rediscover
-   interfaces or repair BCLM drift. The sample status is reused for records;
-   `from` and `to` remain controller states.
+   once and updates its debounce, emits any transition record, then in
+   explicit-profile mode reads/corrects the governor and EPP before the verbose
+   poll observation. On mismatch it emits the exact setprofile attempt record
+   immediately before `cpupower`, with same-path readback, then corrects
+   configured EPP across lexical policy paths with readback for every policy.
+   Quiet polls still emit the setprofile or setprofile-epp record when a command
+   is attempted; equality and read or validation failure do not. BCLM-only mode
+   skips CPU control activity; verbose observation remains nonfatal and has no
+   CPU dependency or mutation effect. It does not rediscover interfaces or
+   repair BCLM drift. The sample status is reused for records; `from` and `to`
+   remain controller states.
 
 With the 77/83 defaults, startup capacity below 83 selects charging and capacity
 at or above 83 selects sailing. Runtime charging changes to sailing at or above
@@ -409,24 +437,25 @@ not select a state or transition.
 
 The daemon reads battery type and current-charge inputs for capacity policy, and
 selected-Battery `status` always controls logged state. Only explicit-profile
-mode uses it to select the CPU governor; it does not read or persist an AC
-plug-state input. Exact single-line `Discharging` logs `state=discharging`
-immediately. In explicit-profile mode, PROFILE applies to samples one through
-four and BATPROFILE from sample five; every other nonempty one-line value resets
-the count and immediately selects PROFILE. Missing, unreadable, or empty status
-fails. An administrator may start the configured service and unplug external
-power, but charge/discharge response is hardware-dependent and `unknown`. Policy
-uses derived usable charge capacity: charging requires BCLM=MAX+1, sailing
-requires BCLM=MIN-1, and runtime transitions require capacity `>= MAX` or
-`< MIN`.
+mode uses it to select the CPU profile, including any configured EPP; it does
+not read or persist an AC plug-state input. Exact single-line `Discharging` logs
+`state=discharging` immediately. In explicit-profile mode, PROFILE applies to
+samples one through four and BATPROFILE from sample five; every other nonempty
+one-line value resets the count and immediately selects PROFILE. Missing,
+unreadable, or empty status fails. An administrator may start the configured
+service and unplug external power, but charge/discharge response is
+hardware-dependent and `unknown`. Policy uses derived usable charge capacity:
+charging requires BCLM=MAX+1, sailing requires BCLM=MIN-1, and runtime
+transitions require capacity `>= MAX` or `< MIN`.
 
 ### Shutdown and recovery
 
 SIGINT, SIGTERM, normal completion, and controlled failures after BCLM control
 has been attempted exit through the `EXIT` trap. The single cleanup function
-independently attempts configured PROFILE governor restoration and direct
-BCLM=100 write/readback only in explicit-profile mode. BCLM-only cleanup writes
-and verifies BCLM=100 without governor access. It emits the cleanup record on
+independently attempts configured PROFILE governor restoration, including
+composite EPP restoration across all affected policies, and direct BCLM=100
+write/readback only in explicit-profile mode. BCLM-only cleanup writes and
+verifies BCLM=100 without governor access. It emits the cleanup record on
 successful BCLM restoration, reports failures, continues after either applicable
 cleanup failure, and makes the exit nonzero when applicable. Cleanup is one-shot
 and does not save or restore the launch-time governor.
@@ -448,8 +477,9 @@ explicit-stop semantics are source-level intent; target lifecycle behavior is
   `/etc/conf.d`.
 
 Installation performs no service action. The administrator sets
-`t2saild_max=83`, `t2saild_min=77`, `t2saild_profile=performance`, and
-`t2saild_batprofile=powersave` in `/etc/conf.d/t2saild`, then may use:
+`t2saild_max=83`, `t2saild_min=77`, `t2saild_profile=performance:performance`,
+and `t2saild_batprofile=powersave:balance_power` in `/etc/conf.d/t2saild`, then
+may use:
 
 - `rc-update add t2saild default` to enable boot start;
 - `rc-service t2saild start` to start;
@@ -462,7 +492,7 @@ evidence. Installation, OpenRC execution, and package results are `unknown`.
 
 ### Package and release
 
-`PKGBUILD` declares `t2saild` version `0.1.1`, release `1`, target `x86_64`,
+`PKGBUILD` declares `t2saild` version `0.1.2`, release `1`, target `x86_64`,
 GPL3, local sources (`t2saild`, `t2saild.initd`, `t2saild.confd`, `Makefile`),
 dependencies `linux-t2`, `findutils`, `util-linux`, and `cpupower`, and
 `backup=('etc/conf.d/t2saild')`. It stages through
@@ -510,27 +540,39 @@ release result is claimed.
   cached. Status cannot affect startup selection, controller state, hysteresis,
   BCLM policy, writes, readbacks, capacity, or transition `from`/`to`; cleanup
   has no state. The status endpoint is guaranteed one-line.
-- Explicit-profile CPU governor control requires `cpupower` and complete
-  PROFILE/BATPROFILE tokens from `scaling_available_governors`. After
-  startup/poll records, each startup or poll reads `scaling_governor`; equality
-  skips the command and the setprofile record, while mismatch emits exactly
-  `record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` immediately
-  before `cpupower frequency-set -g TARGET` and requires same-path readback. The
-  record is unconditional for an attempted command, including quiet polls, and
-  means attempt, not success. Governor-read failure emits no record. Failure is
-  fatal. Explicit-profile cleanup independently attempts configured PROFILE
-  restoration and BCLM=100 write/readback; either failure is diagnostic and
-  makes the exit nonzero. BCLM-only mode does not inspect or clean up governor
-  state and requires neither governor sysfs access nor `cpupower`. Cleanup does
-  not save or restore the launch-time governor.
+- Explicit-profile CPU control requires `cpupower` and parses each of the exact
+  PROFILE/BATPROFILE pair as `GOVERNOR[:EPP]`. It validates each governor
+  component against a complete `scaling_available_governors` token; any complete
+  EPP token available in every affected policy may pair with any governor. Plain
+  profiles perform zero EPP I/O. For a configured EPP, all affected policies are
+  preflighted before mutation, governor control and readback precede lexical
+  per-policy EPP correction, and every policy is read back. After startup or
+  transition as appropriate, and before the enriched poll record, each startup
+  or poll reads `scaling_governor`; equality skips the command and the
+  setprofile record, while mismatch emits exactly
+  `record=setprofile from=<CURRENT> target=<TARGET>
+   streak=<0..5>`
+  immediately before `cpupower frequency-set -g TARGET` and requires same-path
+  readback. Each runtime EPP correction emits its exact setprofile-epp record
+  immediately before its write. Handled cleanup EPP restoration writes emit no
+  such record. Runtime records are unconditional for attempted commands,
+  including quiet polls, and mean attempt, not success. Governor or EPP read
+  failure emits no record. Failure is fatal. Explicit-profile cleanup
+  independently attempts configured PROFILE restoration, including composite
+  EPP, and BCLM=100 write/readback; either failure is diagnostic and makes the
+  exit nonzero. BCLM-only mode does not inspect or clean up CPU state for
+  control and requires neither CPU sysfs access nor `cpupower`; verbose
+  observation is the sole nonfatal exception and enables no validation,
+  mutation, attempt records, dependency, or cleanup. Cleanup does not save or
+  restore the launch-time governor.
 - BCLM writes are direct writes to validated MIN-1, MAX+1, or 100 values,
   followed by a validated readback from the exact selected path. Selected paths
   are retained during the run.
   - A handled explicit-profile exit after control is attempted independently
-    attempts configured PROFILE governor restoration and direct BCLM=100
-    write/readback. BCLM-only cleanup attempts only BCLM=100. Either applicable
-    failure is diagnostic and makes the exit nonzero; abrupt termination is
-    outside that guarantee.
+    attempts configured PROFILE restoration, including composite EPP, and direct
+    BCLM=100 write/readback. BCLM-only cleanup attempts only BCLM=100. Either
+    applicable failure is diagnostic and makes the exit nonzero; abrupt
+    termination is outside that guarantee.
 - The process is foreground, single-process, short linear POSIX shell with
   lowercase runtime variables, exactly one cleanup function, and no application
   PID-file, PID ownership, or PID locking contract.
@@ -601,11 +643,15 @@ The test file defines executable subprocess behavior tests for daemon logic:
   controller state, BCLM policy, hysteresis, capacity, cleanup, and transition
   `from`/`to`;
 - fake-root CPU paths, `cpupower` availability, available-governor and current
-  governor validation, profile selection, equality command suppression, exact
-  setprofile `from`, `target`, and `streak` attempt fields immediately before
-  the governor command, quiet-poll mismatch visibility without a poll record,
-  same-path readback, command/readback failures with PROFILE+BCLM cleanup, and
-  cleanup write-failure reporting.
+  governor validation, `GOVERNOR[:EPP]` parsing, plain-profile zero-EPP
+  behavior, every available governor/EPP pairing, all-policy EPP preflight and
+  readback, governor-before-EPP ordering, EPP-only correction, exact setprofile
+  and setprofile-epp attempt fields immediately before their commands,
+  quiet-poll mismatch visibility without a poll record, same-path readback,
+  command/readback failures with PROFILE+BCLM cleanup, cleanup write-failure
+  reporting, and fresh nonfatal verbose cpu0 governor/EPP observations in both
+  modes, including `unavailable` invalid, missing, unreadable, empty, or
+  multiline values without BCLM-only CPU control side effects.
 
 Static coverage covers intentional external OpenRC forwarding of optional
 existing `t2saild_args` when present, followed by `MAX MIN PROFILE BATPROFILE`,
@@ -662,14 +708,21 @@ No README command or snippet was executed.
   Cleanup independently attempts configured PROFILE restoration and BCLM=100
   write/readback; either failure is diagnostic and makes the exit nonzero, and
   no launch-time governor is saved or restored. BCLM-only mode requires none of
-  those governor dependencies or cleanup operations.
+  those governor dependencies or cleanup operations; verbose cpu0 observations
+  remain nonfatal and do not establish CPU validation, mutation, attempt
+  records, dependency, or cleanup.
+- In explicit-profile mode, a malformed, unsupported, unreadable, or failed EPP
+  preflight fails before initial BCLM mutation. EPP correction or readback
+  failure is fatal after control begins; configured PROFILE cleanup restores its
+  composite EPP independently of BCLM=100 cleanup. Plain profiles perform no EPP
+  I/O. BCLM-only mode remains completely CPU-independent.
 
 ### Settled decisions
 
 - Use positional `MAX MIN [PROFILE BATPROFILE]` operands and exactly the public
   options documented in `SPEC.md`; reject named threshold options and lone,
-  empty, or incomplete profiles. Omitted profiles disable governor management;
-  they have no defaults.
+  empty, or incomplete profiles. Omitted profiles disable CPU management; they
+  have no defaults.
 - Enforce `20 <= MIN < MAX <= 99` before root, discovery, or writes.
 - Use exactly two steady states. Startup uses derived usable charge capacity:
   below MAX charges and at/above MAX sails. Runtime capacity at or above MAX
@@ -695,17 +748,23 @@ No README command or snippet was executed.
   the sole state input; BCLM is the upper-charge actuator/readback interface and
   is freshly read and validated each sample without causing transitions or drift
   repair.
-- In explicit-profile mode, select CPU governors from the selected Battery's
+- In explicit-profile mode, select CPU profiles from the selected Battery's
   status: exact `Discharging` uses PROFILE for its first four consecutive
   samples and BATPROFILE from the fifth; every other nonempty one-line value
   resets the count and immediately uses PROFILE. Read status once per startup or
   poll sample, reuse it for records, and keep it out of capacity, hysteresis,
   controller state, BCLM targets, writes, readbacks, and transition `from`/`to`.
-  After startup/poll records, emit exactly one setprofile attempt record
-  immediately before each mismatched governor command, including quiet polls;
-  emit none on equality or governor-read failure. Handled explicit-profile
-  cleanup restores configured PROFILE; BCLM-only cleanup restores only BCLM=100.
-  Neither saves or restores the launch-time governor.
+  Parse profiles as `GOVERNOR[:EPP]`; plain profiles do zero EPP I/O, and any
+  complete EPP token available in every affected policy may pair with any
+  complete available governor. Correct and verify the governor before every
+  configured EPP policy; each runtime correction emits the exact setprofile-epp
+  record immediately before its write. Handled cleanup EPP restoration writes
+  emit no such record. Governor control precedes EPP correction. Verbose
+  observations append to polls after correction and report invalid, missing,
+  unreadable, empty, or multiline cpu0 values as `unavailable`. Handled
+  explicit-profile cleanup restores configured PROFILE, including composite EPP;
+  BCLM-only cleanup restores only BCLM=100. Neither saves or restores the
+  launch-time governor.
 - Keep status-derived `discharging` limited to emitted startup, verbose-poll,
   and transition `state`; retain exactly two controller states, with transition
   `from` and `to` restricted to `charging` and `sailing`. Read status once per
@@ -746,22 +805,48 @@ exit nonzero. Cleanup does not save or restore the launch-time governor.
 SIGKILL, power loss, and equivalent abrupt termination cannot run the cleanup
 path.
 
-### Superseded profile-command observability
+### Superseded profile-command observability and poll ordering
 
 Before the current implementation, profile changes had no dedicated
 profile-command record. `cpupower` per-CPU output was insufficient to prove the
 daemon's selected target: it could show per-CPU observations, but not the
 validated `CURRENT`, passed `TARGET`, saturated Discharging streak, or the
-command-attempt boundary for the daemon's decision. The implementation now emits
-exactly `record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` after
-the startup/poll records and immediately before each mismatched `cpupower`
-attempt. It emits in quiet mode when a command is attempted, never on equality
-or governor-read failure, and records an attempt rather than success. The
-existing exact five-sample debounce remains: PROFILE serves samples one through
-four, including startup, and BATPROFILE serves sample five onward. Command,
-readback, or mismatch failure remains fatal and uses configured PROFILE plus
-BCLM=100 cleanup after control begins. No hardware timing/order or external
-logger delivery/order is inferred from the record; those remain unknown.
+command-attempt boundary for the daemon's decision. Superseded history placed
+startup/poll records before correction; the implementation then emitted exactly
+`record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` immediately
+before each mismatched `cpupower` attempt. Current behavior keeps startup
+correction after the startup record and performs poll correction after any
+transition record, before the enriched poll record. It emits in quiet mode when
+a command is attempted, never on equality or governor-read failure, and records
+an attempt rather than success. The existing exact five-sample debounce remains:
+PROFILE serves samples one through four, including startup, and BATPROFILE
+serves sample five onward. Command, readback, or mismatch failure remains fatal
+and uses configured PROFILE plus BCLM=100 cleanup after control begins. No
+hardware timing/order or external logger delivery/order is inferred from the
+record; those remain unknown.
+
+### Superseded governor-only profile grammar
+
+Prior verified implementation and documentation treated each explicit profile as
+governor-only: a complete token from `scaling_available_governors`. That grammar
+is superseded by `GOVERNOR[:EPP]` while preserving the existing positional pair,
+two-profile limit, and runtime modes. Source and test definitions now establish
+plain `performance` and `powersave` as zero-EPP governor-only profiles, and
+`powersave:EPP` as the sole composite form. That powersave-only suffix rule is
+superseded: the current implementation permits any complete EPP token present on
+every affected policy with any complete available governor. SPEC REQ-131 through
+REQ-135 record the preflight, ordering, per-policy verification, cleanup, and
+observability transition. These are implementation and test-definition facts;
+hardware EPP effects remain unknown.
+
+### Superseded CPU-blind verbose BCLM-only polls
+
+Earlier BCLM-only behavior emitted verbose polls without CPU observations and
+performed no CPU reads. That behavior is superseded. Current verbose polls in
+either mode append fresh nonfatal cpu0 governor/EPP observations; BCLM-only mode
+still performs no CPU validation, mutation, attempt recording, dependency
+requirement, or cleanup. Invalid, missing, unreadable, empty, and multiline
+observations become `unavailable`.
 
 ### Superseded blanket test root-gate wording
 
@@ -786,10 +871,11 @@ explicit migration history.
 
 The earlier public invocation used positional `MIN MAX`, with MIN first. The
 finalized contract explicitly supersedes that order: the public and OpenRC
-invocation is `MAX MIN [PROFILE BATPROFILE]`. Two operands default to
-`performance`/`powersave`; profiles are accepted only as a pair. Threshold
-validation in that superseded state remained exactly `20 <= MIN < MAX <= 100`;
-the current contract supersedes that bound with `20 <= MIN < MAX <= 99`.
+invocation is `MAX MIN [PROFILE BATPROFILE]`. In that superseded state, two
+operands defaulted to `performance`/`powersave`; profiles were accepted only as
+a pair. Threshold validation in that superseded state remained exactly
+`20 <= MIN < MAX <= 100`; the current contract supersedes that bound with
+`20 <= MIN < MAX <= 99`.
 
 ### Superseded implicit profile defaults
 
@@ -799,8 +885,8 @@ supersedes that behavior: omission selects BCLM-only mode, with no governor
 inspection, `cpupower` requirement, governor sysfs access, diagnostics, or
 cleanup. Only the exact four-operand profile pair enables governor preflight,
 runtime selection, and independent configured-PROFILE/BCLM=100 cleanup. The
-shipped OpenRC configuration remains explicitly governor-enabled by supplying
-`performance` and `powersave`.
+shipped OpenRC configuration remains explicitly CPU-enabled by supplying
+`performance` and `powersave:balance_power`.
 
 ### Superseded `t2saild_args` omission
 
@@ -967,21 +1053,26 @@ from the fifth; every other nonempty value resets the count and selects PROFILE.
 Status cannot affect capacity, controller state, hysteresis, BCLM, writes,
 readbacks, or transition `from`/`to`. Missing, unreadable, or empty status is
 fatal. In explicit-profile mode, CPU preflight requires `cpupower`, validates
-available governor tokens, and validates the current governor before initial
-BCLM control; after startup/poll records, each mismatch emits exactly
+`GOVERNOR[:EPP]` components and all affected policy EPP inputs when configured,
+and validates the current governor before initial BCLM control; after the
+startup record and before each poll record, each mismatch emits exactly
 `record=setprofile from=<CURRENT> target=<TARGET> streak=<0..5>` immediately
-before the attempted command and reads back the selected governor. Equality
-emits no record or command; quiet attempts still emit the record. Handled
-cleanup restores configured PROFILE and BCLM=100 independently; BCLM-only mode
-performs no governor activity and restores only BCLM=100. Either applicable
-failure is diagnostic and makes the exit nonzero. It does not save or restore
-the launch-time governor. Production `/sys` control requires uid-0; the private
-fake-root subprocess seam canonicalizes its override with POSIX shell operations
-before UID gating and bypasses that gate for tests only when the canonical root
-is other than `/sys`. No external `realpath` utility is required for
-canonicalization. Aliases canonicalizing to `/sys` remain root-required before
-discovery. Validation remains before the root check, discovery, and writes.
-OpenRC explicitly supplies 83/77 and performance/powersave and supervises the
+before the attempted command and reads back the selected governor, then corrects
+and reads back configured EPP for every policy. Equality emits no record or
+command; quiet attempts still emit the record. Verbose polls then append fresh
+nonfatal cpu0 governor/EPP observations, using `unavailable` for invalid,
+missing, unreadable, empty, or multiline values. Handled cleanup restores
+configured PROFILE, including composite EPP, and BCLM=100 independently;
+BCLM-only mode retains CPU-independent control and cleanup while allowing those
+verbose observations. Either applicable failure is diagnostic and makes the exit
+nonzero. It does not save or restore the launch-time governor. Production `/sys`
+control requires uid-0; the private fake-root subprocess seam canonicalizes its
+override with POSIX shell operations before UID gating and bypasses that gate
+for tests only when the canonical root is other than `/sys`. No external
+`realpath` utility is required for canonicalization. Aliases canonicalizing to
+`/sys` remain root-required before discovery. Validation remains before the root
+check, discovery, and writes. OpenRC explicitly supplies 83/77,
+`performance:performance`, and `powersave:balance_power`, and supervises the
 foreground process with logger routing; Makefile and package metadata provide
 the three runtime files plus the cpupower dependency.
 

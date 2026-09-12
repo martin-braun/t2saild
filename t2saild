@@ -11,7 +11,7 @@ while [ "$#" -gt 0 ]; do
 			shift
 			;;
 		-V | --version)
-			printf '%s\n' 't2saild 0.1.1'
+			printf '%s\n' 't2saild 0.1.2'
 			exit 0
 			;;
 		-h | --help)
@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
 				'' \
 				'Maintain battery charge between MIN and MAX.' \
 				'' \
-				'  -v, --verbose   Print record=poll min=<MIN> max=<MAX> limit=<LIMIT> target=<TARGET> capacity=<CAPACITY> state=<STATE> on each poll.' \
+				'  -v, --verbose   Print record=poll min=<MIN> max=<MAX> limit=<LIMIT> target=<TARGET> capacity=<CAPACITY> state=<STATE> governor=<GOVERNOR> epp=<EPP> on each poll.' \
 				'  -V, --version   Print the version.' \
 				'  -h, --help      Print this help.'
 			exit 0
@@ -108,6 +108,8 @@ fi
 cpufreq_path=$root/devices/system/cpu/cpu0/cpufreq
 available_governors_path=$cpufreq_path/scaling_available_governors
 governor_path=$cpufreq_path/scaling_governor
+cpu0_epp_path=$cpufreq_path/energy_performance_preference
+epp_root=$root/devices/system/cpu/cpufreq
 
 read_limit() {
 	limit=$(cat "$sysfs_path" 2> /dev/null) || {
@@ -176,9 +178,13 @@ read_status() {
 	fi
 	if [ "$explicit_profile" -eq 1 ]; then
 		if [ "$discharge_streak" -ge 5 ]; then
-			governor_target=$batprofile
+			profile_target=$batprofile
+			governor_target=$batprofile_governor
+			epp_target=$batprofile_epp
 		else
-			governor_target=$profile
+			profile_target=$profile
+			governor_target=$profile_governor
+			epp_target=$profile_epp
 		fi
 	fi
 }
@@ -196,6 +202,111 @@ read_governor() {
 	esac
 }
 
+parse_profile() {
+	profile_value=$1
+	case "$profile_value" in
+		*:*)
+			case "$profile_value" in
+				*:*:*)
+					return 1
+					;;
+				*)
+					profile_governor=${profile_value%%:*}
+					profile_epp=${profile_value#*:}
+					[ -n "$profile_governor" ] && [ -n "$profile_epp" ] || return 1
+					;;
+			esac
+			;;
+		*)
+			profile_governor=$profile_value
+			profile_epp=
+			;;
+	esac
+}
+
+preflight_epp() {
+	epp_target=$1
+	policy_found=0
+	for policy in "$epp_root"/policy*; do
+		[ -d "$policy" ] || continue
+		policy_found=1
+		available_epp_path=$policy/energy_performance_available_preferences
+		preference_path=$policy/energy_performance_preference
+		available_epp=$(cat "$available_epp_path" 2> /dev/null) || {
+			printf 't2saild: cannot read available EPPs: %s\n' \
+				"$available_epp_path" >&2
+			return 1
+		}
+		case "$available_epp" in
+			'' | *[![:graph:][:blank:]]*)
+				printf 't2saild: invalid available EPPs: %s\n' \
+					"$available_epp_path" >&2
+				return 1
+				;;
+		esac
+		epp_found=0
+		set -f
+		for epp in $available_epp; do
+			[ "$epp" = "$epp_target" ] && epp_found=1
+		done
+		set +f
+		if [ "$epp_found" -ne 1 ] || [ ! -r "$preference_path" ] \
+			|| [ ! -w "$preference_path" ]; then
+			printf 't2saild: unavailable EPP profile: %s\n' "$policy" >&2
+			return 1
+		fi
+	done
+	if [ "$policy_found" -ne 1 ]; then
+		printf '%s\n' 't2saild: no EPP policies discovered' >&2
+		return 1
+	fi
+}
+
+read_epp() {
+	preference_path=$1
+	current_epp=$(cat "$preference_path" 2> /dev/null) || {
+		printf 't2saild: cannot read current EPP: %s\n' "$preference_path" >&2
+		return 1
+	}
+	case "$current_epp" in
+		'' | *[![:graph:]]*)
+			printf 't2saild: invalid current EPP: %s\n' "$preference_path" >&2
+			return 1
+			;;
+	esac
+}
+
+set_epp() {
+	epp_target=$1
+	profile_value=$2
+	emit_record=${3:-1}
+	for policy in "$epp_root"/policy*; do
+		[ -d "$policy" ] || continue
+		preference_path=$policy/energy_performance_preference
+		read_epp "$preference_path" || return 1
+		if [ "$current_epp" != "$epp_target" ]; then
+			if [ "$emit_record" -eq 1 ]; then
+				printf 'record=setprofile-epp profile=%s policy=%s from=%s target=%s streak=%s\n' \
+					"$profile_value" "${policy##*/}" "$current_epp" "$epp_target" \
+					"$discharge_streak"
+			fi
+			if ! printf '%s\n' "$epp_target" > "$preference_path"; then
+				printf 't2saild: EPP write failed: %s\n' "$preference_path" >&2
+				return 1
+			fi
+		fi
+	done
+	for policy in "$epp_root"/policy*; do
+		[ -d "$policy" ] || continue
+		preference_path=$policy/energy_performance_preference
+		read_epp "$preference_path" || return 1
+		if [ "$current_epp" != "$epp_target" ]; then
+			printf 't2saild: EPP readback mismatch: %s\n' "$preference_path" >&2
+			return 1
+		fi
+	done
+}
+
 set_governor() {
 	read_governor || return 1
 	if [ "$current_governor" != "$governor_target" ]; then
@@ -211,6 +322,8 @@ set_governor() {
 			return 1
 		fi
 	fi
+	[ -n "$epp_target" ] || return 0
+	set_epp "$epp_target" "$profile_target"
 }
 
 write_limit() {
@@ -254,11 +367,25 @@ if [ "$explicit_profile" -eq 1 ]; then
 	profile_found=0
 	batprofile_found=0
 	available_governors_found=0
+	parse_profile "$profile" || {
+		printf '%s\n' 't2saild: invalid PROFILE' >&2
+		exit 1
+	}
+	profile_governor_saved=$profile_governor
+	profile_epp_saved=$profile_epp
+	parse_profile "$batprofile" || {
+		printf '%s\n' 't2saild: invalid BATPROFILE' >&2
+		exit 1
+	}
+	batprofile_governor=$profile_governor
+	batprofile_epp=$profile_epp
+	profile_governor=$profile_governor_saved
+	profile_epp=$profile_epp_saved
 	set -f
 	for governor in $available_governors; do
 		available_governors_found=1
-		[ "$governor" = "$profile" ] && profile_found=1
-		[ "$governor" = "$batprofile" ] && batprofile_found=1
+		[ "$governor" = "$profile_governor" ] && profile_found=1
+		[ "$governor" = "$batprofile_governor" ] && batprofile_found=1
 	done
 	set +f
 	if [ "$available_governors_found" -eq 0 ] \
@@ -267,8 +394,36 @@ if [ "$explicit_profile" -eq 1 ]; then
 		printf '%s\n' 't2saild: profile is not an available governor' >&2
 		exit 1
 	fi
+	if [ -n "$profile_epp" ] && ! preflight_epp "$profile_epp"; then
+		exit 1
+	fi
+	if [ -n "$batprofile_epp" ] && [ "$batprofile_epp" != "$profile_epp" ] \
+		&& ! preflight_epp "$batprofile_epp"; then
+		exit 1
+	fi
 	read_governor || exit 1
 fi
+
+observe_cpu() {
+	cpu0_governor=unavailable
+	cpu0_epp=unavailable
+	if {
+		IFS= read -r cpu0_value && ! IFS= read -r cpu0_extra
+	} < "$governor_path" 2> /dev/null; then
+		case "$cpu0_value" in
+			'' | *[![:graph:]]*) ;;
+			*) cpu0_governor=$cpu0_value ;;
+		esac
+	fi
+	if {
+		IFS= read -r cpu0_value && ! IFS= read -r cpu0_extra
+	} < "$cpu0_epp_path" 2> /dev/null; then
+		case "$cpu0_value" in
+			'' | *[![:graph:]]*) ;;
+			*) cpu0_epp=$cpu0_value ;;
+		esac
+	fi
+}
 
 cleanup() {
 	status=$?
@@ -278,7 +433,7 @@ cleanup() {
 		if [ "$explicit_profile" -eq 1 ]; then
 			restore_governor=1
 			if read_governor; then
-				if [ "$current_governor" = "$profile" ]; then
+				if [ "$current_governor" = "$profile_governor" ]; then
 					restore_governor=0
 				fi
 			else
@@ -286,16 +441,22 @@ cleanup() {
 				cleanup_failed=1
 			fi
 			if [ "$restore_governor" -eq 1 ]; then
-				if ! cpupower frequency-set -g "$profile"; then
+				if ! cpupower frequency-set -g "$profile_governor"; then
 					printf 't2saild: cleanup governor command failed\n' >&2
 					cleanup_failed=1
 				elif ! read_governor; then
 					printf 't2saild: cleanup governor readback failed: %s\n' \
 						"$governor_path" >&2
 					cleanup_failed=1
-				elif [ "$current_governor" != "$profile" ]; then
+				elif [ "$current_governor" != "$profile_governor" ]; then
 					printf 't2saild: cleanup governor readback mismatch: %s\n' \
 						"$governor_path" >&2
+					cleanup_failed=1
+				fi
+			fi
+			if [ -n "$profile_epp" ]; then
+				if ! set_epp "$profile_epp" "$profile" 0; then
+					printf 't2saild: cleanup EPP restoration failed\n' >&2
 					cleanup_failed=1
 				fi
 			fi
@@ -372,12 +533,14 @@ while :; do
 			"$from" "$state" "$minimum" "$maximum" "$pre_limit" "$target" "$limit" \
 			"$capacity" "$logged_state"
 	fi
-	if [ "$verbose" -eq 1 ]; then
-		printf 'record=poll min=%s max=%s limit=%s target=%s capacity=%s state=%s\n' \
-			"$minimum" "$maximum" "$limit" "$target" "$capacity" "$logged_state"
-	fi
 	if [ "$explicit_profile" -eq 1 ]; then
 		set_governor || exit 1
+	fi
+	if [ "$verbose" -eq 1 ]; then
+		observe_cpu
+		printf 'record=poll min=%s max=%s limit=%s target=%s capacity=%s state=%s governor=%s epp=%s\n' \
+			"$minimum" "$maximum" "$limit" "$target" "$capacity" "$logged_state" \
+			"$cpu0_governor" "$cpu0_epp"
 	fi
 
 	poll_count=$((poll_count + 1))
