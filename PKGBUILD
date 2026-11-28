@@ -6,7 +6,7 @@ pkgdesc="Shell daemon for T2 Mac battery sail control with OpenRC service defini
 arch=('x86_64')
 url='https://github.com/martin-braun/t2saild'
 license=('GPL3')
-depends=('linux-t2' 'findutils' 'util-linux' 'cpupower')
+depends=('findutils' 'util-linux' 'cpupower')
 source=('t2saild' 't2saild.initd' 't2saild.confd' 'Makefile')
 sha256sums=('fb5d8944854d5418573dbb9ef4353b645a321e7345b27d9dde8c939ba0b73620'
             '93d0af471ca3fe59020e92c8d396f4099d4f9cdf1a520108d4396eea2e334c7d'
