@@ -21,7 +21,7 @@ CPU management; there are no implicit profile defaults.
 
 ## Requirements
 
-- Linux on Apple T2 hardware with a usable battery and supported charge-limit
+- Linux on Apple T2 hardware with a usable battery and a supported charge-limit
   interface
 - OpenRC (optional)
 - root access

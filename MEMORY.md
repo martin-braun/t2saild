@@ -21,7 +21,7 @@ CLI stays positional so the surface stays small and OpenRC does not translate th
 
 Historical operator observations ≠ static source inspection. Neither is hardware, OpenRC, logger, or package guarantee. Source backing: `t2saild`, initd/confd, tests. Pasted history backs reasons.
 
-Before deployment, verify actual models, kernel, distros, and alias behavior; unplug, BCLM, governor, and EPP; cleanup; target permissions; OpenRC directives, respawn, and stop; logger delivery, order, destination, and persistence; install, staging, build, release, and provenance (checksums skipped). No documented monitoring cadence, backup, upgrade, or rollback procedure.
+Before deployment, verify actual models, kernel, distros, and alias behavior; unplug, BCLM, governor, and EPP; cleanup; target permissions; OpenRC directives, respawn, and stop; logger delivery, order, destination, and persistence; install, staging, build, release, and provenance (checksums skipped). Operator's namcap packaging workflow handles PKGBUILD checksum updates. Builder does not update them, create checksum handoffs, or treat them as blockers. Not a claim about stock namcap. No documented monitoring cadence, backup, upgrade, or rollback procedure.
 
 CONTEXT sync did not execute `make test`. That is not an assertion the suite was never run anywhere.
 
@@ -42,6 +42,8 @@ Apply margins to the actuator, not the measurement: `MAX+1` is intended to let c
 ## Discovery and records
 
 Auditability over ambiguity rejection. First-match retained paths kept. Alias dedup, rediscovery, and drift repair are not the retained model.
+
+Prefer `charge_control_end_threshold`. Legacy `battery_charge_limit` only when that node is absent or a successful read is empty. No later switch. One non-verbose `record=charge-limit path=...`; no added telemetry.
 
 `cpupower` could not show validated current, chosen target, streak, or daemon attempt. Stdout/stderr did not identify the daemon decision. Quiet attempt vs success/readback. Formerly polled before correction. Startup record still precedes; then transition, correction, poll — not external timing. Attempt records are not success (governor/EPP records near 289/313 precede the command and readback).
 

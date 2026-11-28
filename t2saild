@@ -11,7 +11,7 @@ while [ "$#" -gt 0 ]; do
 			shift
 			;;
 		-V | --version)
-			printf '%s\n' 't2saild 0.1.2'
+			printf '%s\n' 't2saild 0.2.0'
 			exit 0
 			;;
 		-h | --help)
@@ -85,12 +85,6 @@ if [ "$(id -u 2> /dev/null)" != 0 ] \
 	exit 1
 fi
 
-sysfs_path=$(find "$root/devices" -name battery_charge_limit -print -quit 2> /dev/null)
-if [ -z "$sysfs_path" ]; then
-	printf '%s\n' 't2saild: no battery_charge_limit discovered' >&2
-	exit 1
-fi
-
 battery_path=
 for path in "$root"/class/power_supply/*; do
 	[ -d "$path" ] || continue
@@ -111,11 +105,14 @@ governor_path=$cpufreq_path/scaling_governor
 cpu0_epp_path=$cpufreq_path/energy_performance_preference
 epp_root=$root/devices/system/cpu/cpufreq
 
-read_limit() {
+read_limit_value() {
 	limit=$(cat "$sysfs_path" 2> /dev/null) || {
 		printf 't2saild: cannot read current limit: %s\n' "$sysfs_path" >&2
 		return 1
 	}
+}
+
+validate_limit() {
 	case "$limit" in
 		'' | *[!0-9]*)
 			printf 't2saild: invalid current limit: %s\n' "$sysfs_path" >&2
@@ -127,6 +124,10 @@ read_limit() {
 		printf 't2saild: invalid current limit: %s\n' "$sysfs_path" >&2
 		return 1
 	fi
+}
+
+read_limit() {
+	read_limit_value && validate_limit
 }
 
 read_capacity() {
@@ -342,7 +343,21 @@ write_limit() {
 	fi
 }
 
-read_limit || exit 1
+sysfs_path=$root/class/power_supply/macsmc-battery/charge_control_end_threshold
+limit=
+if [ -e "$sysfs_path" ]; then
+	read_limit_value || exit 1
+fi
+if [ -z "$limit" ]; then
+	sysfs_path=$(find "$root/devices" -name battery_charge_limit -print -quit 2> /dev/null)
+	if [ -z "$sysfs_path" ]; then
+		printf '%s\n' 't2saild: no charge_control_end_threshold value or battery_charge_limit discovered' >&2
+		exit 1
+	fi
+	read_limit_value || exit 1
+fi
+validate_limit || exit 1
+printf 'record=charge-limit path=%s\n' "$sysfs_path"
 read_capacity || exit 1
 
 if [ "$explicit_profile" -eq 1 ]; then

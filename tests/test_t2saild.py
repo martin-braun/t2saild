@@ -199,6 +199,10 @@ class FakeSysfs(unittest.TestCase):
             env=environment,
         )
         self.addCleanup(self.reap_daemon, process)
+        self.assertEqual(
+            f"record=charge-limit path={self.limit}\n",
+            process.stdout.readline(),
+        )
         return process
 
     @staticmethod
@@ -1016,12 +1020,13 @@ exec """,
         lines = result.stdout.splitlines()
         self.assertEqual(
             [
+                f"record=charge-limit path={self.limit}",
                 "record=startup min=77 max=83 limit=84 target=84 capacity=50 "
                 "state=charging",
                 "record=setprofile from=powersave target=performance streak=0",
                 "fake-cpupower frequency-set -g performance",
             ],
-            lines[:3],
+            lines[:4],
         )
         self.assertNotIn("record=poll", result.stdout)
 
@@ -1698,6 +1703,54 @@ exec """,
 
 
 class DiscoveryAndIoTests(FakeSysfs):
+    def test_charge_limit_selection_and_cleanup(self):
+        modern = (
+            self.battery.parent / "macsmc-battery/charge_control_end_threshold"
+        )
+        modern.parent.mkdir()
+        for value, legacy_present in (
+            (None, True),
+            ("\n", True),
+            ("0\n", True),
+            ("80\n", False),
+        ):
+            with self.subTest(value=value, legacy_present=legacy_present):
+                if value is not None:
+                    self.write(modern, value)
+                if legacy_present:
+                    self.write(self.limit, "80\n")
+                else:
+                    self.limit.unlink()
+                selected = modern if value and value.strip() else self.limit
+                result = self.run_daemon(minimum=20, polls=2)
+                self.assertEqual(0, result.returncode, result.stderr)
+                records = [
+                    line
+                    for line in result.stdout.splitlines()
+                    if line.startswith("record=charge-limit")
+                ]
+                self.assertEqual(
+                    [f"record=charge-limit path={selected}"], records
+                )
+                self.assertIn("limit=19 target=19", result.stdout)
+                self.assertEqual("100\n", selected.read_text())
+                if selected == modern and legacy_present:
+                    self.assertEqual("80\n", self.limit.read_text())
+                elif selected == self.limit and value is not None:
+                    self.assertEqual(value, modern.read_text())
+
+    def test_invalid_modern_limit_does_not_select_legacy(self):
+        modern = (
+            self.battery.parent / "macsmc-battery/charge_control_end_threshold"
+        )
+        modern.parent.mkdir()
+        self.write(modern, "invalid\n")
+        result = self.run_daemon()
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(f"invalid current limit: {modern}", result.stderr)
+        self.assertNotIn("record=charge-limit", result.stdout)
+        self.assertEqual("80\n", self.limit.read_text())
+
     def test_first_match_bclm_and_battery_is_used(self):
         second_limit = self.root / "devices/aaa/battery_charge_limit"
         second_limit.parent.mkdir()
