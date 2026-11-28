@@ -1,10 +1,4 @@
-.copier-answers.yml
-.rsyncignore
-
-.agents
-.opencode
-opencode.json
-# CONTEXT.md
+!MEMORY.md
 
 # Created by https://www.toptal.com/developers/gitignore/api/python,archlinuxpackages,vim,visualstudiocode
 # Edit at https://www.toptal.com/developers/gitignore?templates=python,archlinuxpackages,vim,visualstudiocode
