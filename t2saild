@@ -11,7 +11,7 @@ while [ "$#" -gt 0 ]; do
 			shift
 			;;
 		-V | --version)
-			printf '%s\n' 't2saild 0.2.0'
+			printf '%s\n' 't2saild 0.2.1'
 			exit 0
 			;;
 		-h | --help)
@@ -85,20 +85,6 @@ if [ "$(id -u 2> /dev/null)" != 0 ] \
 	exit 1
 fi
 
-battery_path=
-for path in "$root"/class/power_supply/*; do
-	[ -d "$path" ] || continue
-	type=$(cat "$path/type" 2> /dev/null) || continue
-	if [ "$type" = Battery ]; then
-		battery_path=$path
-		break
-	fi
-done
-if [ -z "$battery_path" ]; then
-	printf '%s\n' 't2saild: no type=Battery power supply discovered' >&2
-	exit 1
-fi
-
 cpufreq_path=$root/devices/system/cpu/cpu0/cpufreq
 available_governors_path=$cpufreq_path/scaling_available_governors
 governor_path=$cpufreq_path/scaling_governor
@@ -159,7 +145,7 @@ read_capacity() {
 	capacity=$((100 * charge_now / charge_full))
 }
 
-read_status() {
+read_status_value() {
 	status_line=$(cat "$battery_path/status" 2> /dev/null) || {
 		printf 't2saild: cannot read status: %s\n' "$battery_path/status" >&2
 		return 1
@@ -168,6 +154,9 @@ read_status() {
 		printf 't2saild: empty status: %s\n' "$battery_path/status" >&2
 		return 1
 	}
+}
+
+apply_status() {
 	if [ "$status_line" = Discharging ]; then
 		logged_state=discharging
 		if [ "$discharge_streak" -lt 5 ]; then
@@ -343,7 +332,57 @@ write_limit() {
 	fi
 }
 
-sysfs_path=$root/class/power_supply/macsmc-battery/charge_control_end_threshold
+discover_battery() {
+	battery_path=$mac_battery
+	if [ "$sysfs_path" = "$mac_threshold" ] || [ "$(cat "$mac_battery/type" 2> /dev/null)" = Battery ]; then
+		read_capacity && read_status_value
+		return $?
+	fi
+
+	# Older drivers may omit scope. Prefer a system battery over unscoped candidates.
+	best_rank=0
+	set --
+	for battery_path in "$root"/class/power_supply/*; do
+		[ "$(cat "$battery_path/type" 2> /dev/null)" = Battery ] || continue
+		scope=Unknown
+		if [ -e "$battery_path/scope" ]; then
+			scope=$(cat "$battery_path/scope") || continue
+		fi
+		case "$scope" in
+			System) rank=2 ;;
+			Unknown) rank=1 ;;
+			*) continue ;;
+		esac
+		[ "$rank" -ge "$best_rank" ] || continue
+		read_capacity && read_status_value || continue
+		if [ "$rank" -gt "$best_rank" ]; then
+			best_rank=$rank
+			set --
+		fi
+		set -- "$@" "$battery_path"
+		selected_capacity=$capacity
+		selected_status=$status_line
+	done
+	case $# in
+		0)
+			printf '%s\n' 't2saild: no usable type=Battery power supply discovered' >&2
+			return 1
+			;;
+		1)
+			battery_path=$1
+			capacity=$selected_capacity
+			status_line=$selected_status
+			;;
+		*)
+			printf 't2saild: ambiguous battery: %s\n' "$@" >&2
+			return 1
+			;;
+	esac
+}
+
+mac_battery=$root/class/power_supply/macsmc-battery
+mac_threshold=$mac_battery/charge_control_end_threshold
+sysfs_path=$mac_threshold
 limit=
 if [ -e "$sysfs_path" ]; then
 	read_limit_value || exit 1
@@ -358,7 +397,7 @@ if [ -z "$limit" ]; then
 fi
 validate_limit || exit 1
 printf 'record=charge-limit path=%s\n' "$sysfs_path"
-read_capacity || exit 1
+discover_battery || exit 1
 
 if [ "$explicit_profile" -eq 1 ]; then
 	if ! command -v cpupower > /dev/null 2>&1; then
@@ -511,7 +550,7 @@ control_attempted=1
 if ! write_limit "$target"; then
 	exit 1
 fi
-read_status || exit 1
+apply_status
 printf 'record=startup min=%s max=%s limit=%s target=%s capacity=%s state=%s\n' \
 	"$minimum" "$maximum" "$limit" "$target" "$capacity" "$logged_state"
 if [ "$explicit_profile" -eq 1 ]; then
@@ -542,7 +581,8 @@ while :; do
 		state=charging
 		transition=1
 	fi
-	read_status || exit 1
+	read_status_value || exit 1
+	apply_status
 	if [ "$transition" -eq 1 ]; then
 		printf 'record=transition from=%s to=%s min=%s max=%s pre_limit=%s target=%s post_limit=%s capacity=%s state=%s\n' \
 			"$from" "$state" "$minimum" "$maximum" "$pre_limit" "$target" "$limit" \

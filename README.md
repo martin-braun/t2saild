@@ -32,6 +32,15 @@ CPU management; there are no implicit profile defaults.
   available in every affected CPU policy
 - Hosts using only plain profiles require no EPP support.
 
+A mouse or other peripheral that also appears as a battery supply is ignored.
+The modern charge-limit node uses the `macsmc-battery` supply for charge
+readings. Without that node, the daemon uses `macsmc-battery` when its type is
+`Battery`. Otherwise it needs one supply whose type is `Battery`, whose scope is
+`System` or absent/`Unknown`, and whose `charge_now`, `charge_full`, and
+`status` can be read. `Device` supplies are ignored. A `System` supply outranks
+absent or `Unknown` supplies. If the best remaining supplies tie, the daemon
+stops before changing the charge limit.
+
 ## Installation
 
 From the checkout, install directly:

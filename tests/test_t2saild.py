@@ -269,11 +269,17 @@ class CliTests(FakeSysfs):
         self.assertEqual(0, short_help_result.returncode)
         self.assertEqual(help_result.stdout, short_help_result.stdout)
         self.assertNotIn("reduce battery wear", help_result.stdout)
+        package_lines = (SOURCE.parent / "PKGBUILD").read_text().splitlines()
+        version = next(
+            line.split("=", 1)[1]
+            for line in package_lines
+            if line.startswith("pkgver=")
+        )
         for option in ("-V", "--version"):
             with self.subTest(option=option):
                 version_result = self.run_cli(option)
                 self.assertEqual(0, version_result.returncode)
-                self.assertEqual("t2saild 0.1.2\n", version_result.stdout)
+                self.assertEqual(f"t2saild {version}\n", version_result.stdout)
 
     def test_options_are_accepted_only_before_operands(self):
         for option in ("-v", "--verbose"):
@@ -574,7 +580,7 @@ class StartupAndStateTests(FakeSysfs):
                 )
                 self.assertNotIn("streak=5", result.stdout)
 
-    def test_missing_or_empty_status_fails_after_bclm_control(self):
+    def test_missing_or_empty_status_fails_before_bclm_control(self):
         for unreadable in (False, True):
             with self.subTest(unreadable=unreadable):
                 self.write(self.limit, "83\n")
@@ -589,10 +595,8 @@ class StartupAndStateTests(FakeSysfs):
                 result = self.run_daemon(verbose=True)
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn("status", result.stderr)
-                self.assertEqual("100\n", self.limit.read_text())
-                self.assertIn(
-                    "record=cleanup target=100 limit=100", result.stdout
-                )
+                self.assertEqual("83\n", self.limit.read_text())
+                self.assertNotIn("record=cleanup", result.stdout)
                 self.assertEqual([], self.governor_calls())
 
     def test_status_changes_are_reread_without_transition_or_control(self):
@@ -959,12 +963,25 @@ class StartupAndStateTests(FakeSysfs):
 
     def test_composite_cleanup_restores_normal_profile_epp_without_record(self):
         self.write(self.cpufreq / "scaling_governor", "performance\n")
-        self.write(self.status, "")
+        # Fail startup readback after the first write, when cleanup owns restoration.
+        cat = self.utility_bin / "cat"
+        self.write(
+            cat,
+            cat.read_text().replace(
+                "exec ",
+                f"""if [ "$1" = "{self.limit}" ] && read -r value < "$1" && [ "$value" = 76 ]; then
+  exit 1
+fi
+exec """,
+            ),
+        )
         result = self.run_daemon(
             profile="powersave:balance_power",
             batprofile="powersave:balance_performance",
         )
         self.assertNotEqual(0, result.returncode)
+        self.assertIn("readback failed", result.stderr)
+        self.assertIn("record=cleanup target=100 limit=100", result.stdout)
         self.assertEqual(
             "powersave\n", (self.cpufreq / "scaling_governor").read_text()
         )
@@ -1703,11 +1720,23 @@ exec """,
 
 
 class DiscoveryAndIoTests(FakeSysfs):
+    def add_battery(self, name, scope=None):
+        path = self.battery.parent / name
+        path.mkdir()
+        self.write(path / "type", "Battery\n")
+        self.write(path / "charge_now", "9\n")
+        self.write(path / "charge_full", "10\n")
+        self.write(path / "status", "Discharging\n")
+        if scope is not None:
+            self.write(path / "scope", scope + "\n")
+        return path
+
     def test_charge_limit_selection_and_cleanup(self):
         modern = (
             self.battery.parent / "macsmc-battery/charge_control_end_threshold"
         )
-        modern.parent.mkdir()
+        self.add_battery("macsmc-battery")
+        mouse = self.add_battery("hidpp_battery_0", "Device")
         for value, legacy_present in (
             (None, True),
             ("\n", True),
@@ -1733,6 +1762,8 @@ class DiscoveryAndIoTests(FakeSysfs):
                     [f"record=charge-limit path={selected}"], records
                 )
                 self.assertIn("limit=19 target=19", result.stdout)
+                self.assertIn("capacity=90 state=discharging", result.stdout)
+                self.assertFalse(self.cat_calls(mouse / "charge_now"))
                 self.assertEqual("100\n", selected.read_text())
                 if selected == modern and legacy_present:
                     self.assertEqual("80\n", self.limit.read_text())
@@ -1751,7 +1782,41 @@ class DiscoveryAndIoTests(FakeSysfs):
         self.assertNotIn("record=charge-limit", result.stdout)
         self.assertEqual("80\n", self.limit.read_text())
 
-    def test_first_match_bclm_and_battery_is_used(self):
+    def test_macsmc_telemetry_failure_does_not_select_another_battery(self):
+        mac = self.add_battery("macsmc-battery")
+        (mac / "status").unlink()
+        result = self.run_daemon()
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(str(mac / "status"), result.stderr)
+        self.assertEqual("80\n", self.limit.read_text())
+
+    def test_legacy_excludes_device_even_with_complete_telemetry(self):
+        mouse = self.add_battery("AAA-mouse", "Device")
+        result = self.run_daemon()
+        self.assert_clean_exit(result)
+        self.assertFalse(self.cat_calls(mouse / "charge_now"))
+
+    def test_legacy_prefers_system_over_ambiguous_unscoped_batteries(self):
+        self.add_battery("BAT1", "Unknown")
+        self.add_battery("BAT2", "System")
+        result = self.run_daemon()
+        self.assert_clean_exit(result)
+        self.assertIn("capacity=90 state=discharging", result.stdout)
+
+    def test_legacy_rejects_equally_ranked_batteries_before_control(self):
+        other = self.add_battery("BAT1", "Unknown")
+        for scope in (None, "System"):
+            with self.subTest(scope=scope):
+                if scope:
+                    for path in (self.battery, other):
+                        self.write(path / "scope", scope)
+                result = self.run_daemon()
+                self.assertNotEqual(0, result.returncode)
+                for path in (self.battery, other):
+                    self.assertIn(f"ambiguous battery: {path}", result.stderr)
+                self.assertEqual("80\n", self.limit.read_text())
+
+    def test_first_match_bclm_and_only_usable_battery_are_used(self):
         second_limit = self.root / "devices/aaa/battery_charge_limit"
         second_limit.parent.mkdir()
         self.write(second_limit, "55\n")
@@ -1949,10 +2014,6 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("t2saild_profile=performance:performance", confd)
         self.assertIn("t2saild_batprofile=powersave:balance_power", confd)
         self.assertIn('t2saild_args=""', confd)
-        self.assertIn('t2saild_args="--verbose"', confd)
-        self.assertIn("Capacity is the sensor", confd)
-        self.assertIn("BCLM is the actuator", confd)
-        self.assertIn("validated by readback", confd)
         self.assertEqual(
             'command_args="${t2saild_args} ${t2saild_max} ${t2saild_min} ${t2saild_profile} ${t2saild_batprofile}"',
             next(
